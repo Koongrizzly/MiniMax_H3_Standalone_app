@@ -593,11 +593,15 @@ WIDESCREEN_21_9_PRESETS = {
     "Medium — 1344 × 576": (1344, 576),
     "High — 1792 × 768": (1792, 768),
 }
+# experimental dreamverse switch: set True to expose Dreamverse in this GUI
+# and enable its native bridge requests. Kept off for public releases.
+EXPERIMENTAL_DREAMVERSE_SWITCH = False
+
 DEFAULT_RESOLUTION = "832 × 448"
 NORMAL_FRAME_MAX = 719   # last H3 native-grid value below 30 seconds (29.958 s at 24 FPS)
 EXPERIMENTAL_FRAME_MAX = 2385  # last H3 native-grid value at/below 100 seconds (99.375 s at 24 FPS)
-FRAME_PRESETS = list(range(124, NORMAL_FRAME_MAX + 1, 17))
-EXPERIMENTAL_FRAME_PRESETS = list(range(124, EXPERIMENTAL_FRAME_MAX + 1, 17))
+FRAME_PRESETS = list(range(90, NORMAL_FRAME_MAX + 1, 17))
+EXPERIMENTAL_FRAME_PRESETS = list(range(90, EXPERIMENTAL_FRAME_MAX + 1, 17))
 SAMPLERS = [
     "euler", "euler_cfg_pp", "euler_ancestral", "euler_ancestral_cfg_pp",
     "heun", "heunpp2", "exp_heun_2_x0", "exp_heun_2_x0_sde",
@@ -1522,6 +1526,12 @@ class MainWindow(QMainWindow):
         self._build_timeline_tab()
         self._build_beatsync_tab()
         self._build_settings_tab()
+        self.dreamverse_widget = None
+        if EXPERIMENTAL_DREAMVERSE_SWITCH:
+            from helpers.dreamverse_gui import DreamverseWidget
+            self.dreamverse_widget = DreamverseWidget(self)
+            dreamverse_index = self.tabs.addTab(self.dreamverse_widget, "Dreamverse")
+            self.tabs.tabBar().setTabData(dreamverse_index, "dreamverse")
         if getattr(self, "timeline_widget", None) is not None:
             self.timeline_widget.initialize_from_current_settings()
         self._adopt_global_preview_pane()
@@ -8064,6 +8074,10 @@ exit /b %RC%
         finally:
             new = [j for j in self.queue_jobs if j.get("id") not in before]
             state["ids"].extend(j["id"] for j in new)
+            if new and state.get("dreamverse"):
+                for job in new:
+                    job["dreamverse_request_id"] = state["id"]
+                self._save_queue_state()
             generation = next((j for j in new if j.get("mode") in (0,1,2) and not j.get("job_type")), None)
             if generation:
                 state["index"] += 1
@@ -8118,6 +8132,11 @@ exit /b %RC%
                     self._codex_reply(request_id, {"ok":True,"jobs":[self._codex_job_summary(j) for j in self.queue_jobs]})
                 elif action == "settings":
                     self._codex_reply(request_id, {"ok":True,"settings":self.settings_dict()})
+                elif isinstance(action, str) and action.startswith("dreamverse-"):
+                    if not EXPERIMENTAL_DREAMVERSE_SWITCH:
+                        raise ValueError("Dreamverse is disabled by the experimental dreamverse switch.")
+                    from runtime.dreamverse.queue import handle
+                    handle(self, request, RESOLUTION_PRESETS, WIDESCREEN_21_9_PRESETS, FRAME_PRESETS)
                 elif action in ("validate-batch", "enqueue-batch"):
                     specs = request["specs"]
                     if not isinstance(specs, list) or not specs:
@@ -8843,6 +8862,8 @@ exit /b %RC%
 
     def closeEvent(self, e):
         self._closing = True
+        if getattr(self, "dreamverse_widget", None) is not None:
+            self.dreamverse_widget.stop()
         if hasattr(self, "_codex_timer"):
             self._codex_timer.stop()
             try:

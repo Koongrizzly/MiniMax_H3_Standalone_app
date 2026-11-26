@@ -7,7 +7,7 @@ A MiniMax-native music-video helper for FrameVision / standalone PySide6 use.
 Design rules:
 - Ref2VA is the generation path because it can condition on the song audio slice.
 - The master song timeline is authoritative; MiniMax frame counts are generation constraints.
-- MiniMax native frame counts are selected from the 17-frame grid (124 + n*17).
+- MiniMax native frame counts are selected from the 17-frame grid (90 + n*17).
 - Generated clips may include a small head/tail margin and are trimmed during assembly.
 - Lyric songs prefer Whisper phrase boundaries; instrumental songs use evenly distributed,
   beat-aware cuts without treating tiny timing mismatches as fatal.
@@ -173,7 +173,7 @@ if not MINIMAX_PY.is_file():
 GENERATE_REF = HELPERS_DIR / "generate_ref.py"
 
 NORMAL_FRAME_MAX = 719
-MUSIC_FRAME_MIN = 124
+MUSIC_FRAME_MIN = 90
 MUSIC_FRAME_DEFAULT_MAX = 396
 MUSIC_FRAME_GRID = tuple(range(MUSIC_FRAME_MIN, MUSIC_FRAME_DEFAULT_MAX + 1, 17))
 FPS = 24.0

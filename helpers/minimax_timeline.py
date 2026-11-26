@@ -1245,7 +1245,7 @@ class TimelineCanvas(QWidget):
         self.selected_id: str | None = None
         self.selected_ids: set[str] = set()
         self.pixels_per_second = 38.0
-        self.allowed_frames: list[int] = list(range(124, 720, 17))
+        self.allowed_frames: list[int] = list(range(90, 720, 17))
         self._rects: list[tuple[str, float, float]] = []
         self._audio_rects: list[tuple[str, QRect]] = []
         self._press_x = 0.0
@@ -1995,7 +1995,7 @@ class TimelineTab(QWidget):
         self.assemble_timeline_callback = assemble_timeline_callback
         self.preview_result_callback = preview_result_callback
         self.open_output_callback = open_output_callback
-        self.frame_values = sorted({int(v) for v in (frame_values or range(124, 720, 17))})
+        self.frame_values = sorted({int(v) for v in (frame_values or range(90, 720, 17))})
         self.project = self._new_project_data()
         self.selected_clip_id: str | None = None
         self.selected_clip_ids: set[str] = set()
