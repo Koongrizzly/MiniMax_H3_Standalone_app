@@ -7,7 +7,7 @@ A MiniMax-native music-video helper for FrameVision / standalone PySide6 use.
 Design rules:
 - Ref2VA is the generation path because it can condition on the song audio slice.
 - The master song timeline is authoritative; MiniMax frame counts are generation constraints.
-- MiniMax native frame counts are selected from the 17-frame grid (90 + n*17).
+- MiniMax native frame counts are selected from the 17-frame grid (73 + n*17).
 - Generated clips may include a small head/tail margin and are trimmed during assembly.
 - Lyric songs prefer Whisper phrase boundaries; instrumental songs use evenly distributed,
   beat-aware cuts without treating tiny timing mismatches as fatal.
@@ -173,7 +173,7 @@ if not MINIMAX_PY.is_file():
 GENERATE_REF = HELPERS_DIR / "generate_ref.py"
 
 NORMAL_FRAME_MAX = 719
-MUSIC_FRAME_MIN = 90
+MUSIC_FRAME_MIN = 73
 MUSIC_FRAME_DEFAULT_MAX = 396
 MUSIC_FRAME_GRID = tuple(range(MUSIC_FRAME_MIN, MUSIC_FRAME_DEFAULT_MAX + 1, 17))
 FPS = 24.0
@@ -725,6 +725,7 @@ class MusicProject:
     tail_padding: float = 0.45
     phrase_snap_tolerance: float = 1.25
     beat_sensitivity: int = 10
+    dance_timing: bool = False
     whisper_timing_enabled: bool = True
     visible_lyric_subtitles: bool = False
     job_seed: int = -1
@@ -1083,6 +1084,83 @@ def _choose_next_instrumental_boundary(
         return min(in_range, key=lambda b: abs(float(b.time) - wanted)).time
     return min(hard_limit, cursor + min(max_edit, max(min_edit, 6.5)))
 
+def _dance_grid(beats: Sequence[Beat]) -> Tuple[float, float]:
+    """Estimate a steady dance pulse and phase from RMS peaks, not peak count."""
+    peaks = sorted((float(b.time), max(0.01, float(b.strength))) for b in beats
+                   if math.isfinite(float(b.time)))
+    if len(peaks) < 4:
+        return 0.0, 0.0
+    # Search 85–180 BPM; tolerate missed kicks and offbeat peaks. Prefer the
+    # stronger events and a typical dance tempo only as a weak tie-breaker.
+    peaks = peaks[:2400]
+    total = sum(w for _, w in peaks)
+    best = None
+    for bpm in range(850, 1801):
+        period = 600.0 / bpm
+        x = sum(w * math.cos(2 * math.pi * t / period) for t, w in peaks)
+        y = sum(w * math.sin(2 * math.pi * t / period) for t, w in peaks)
+        coherence = math.hypot(x, y) / total
+        score = coherence - 0.035 * abs(bpm / 10 - 125) / 55
+        if best is None or score > best[0]:
+            best = (score, period, math.atan2(y, x) * period / (2 * math.pi), coherence)
+    if best is None or best[3] < 0.20:
+        return 0.0, 0.0
+    return best[1], best[2] % best[1]
+
+
+def _choose_next_dance_boundary(cursor: float, hard_limit: float,
+                                project: MusicProject, grid: Tuple[float, float],
+                                lyric_bounds: Sequence[float],
+                                recent_frames: Sequence[int] = ()) -> float:
+    period, phase = grid
+    if period <= 0:
+        return _choose_next_instrumental_boundary(cursor, hard_limit,
+            project.analysis.sections, project.analysis.beats, project, project.max_frames)
+    if hard_limit >= project.analysis.duration - 0.001 and project.analysis.duration > 0:
+        if hard_limit - cursor <= 4 * period:
+            return hard_limit
+    # Keep a single track-wide pulse phase; do not restart the beat count after
+    # each clip. The initial partial beat is aligned to the inferred pulse.
+    start_tick = round((cursor - phase) / period)
+    section = _section_at(cursor + 0.05, project.analysis.sections)
+    preferred = {"intro": 16, "break": 16, "verse": 8, "chorus": 8,
+                 "drop": 8, "outro": 16}.get(section, 8)
+    bounds = [float(t) for sec in project.analysis.sections for t in (sec.start, sec.end)]
+    padding = min(cursor, project.head_padding) + project.tail_padding
+    choices = []
+    # Powers of two are preferences, not exclusive choices. Six, ten and
+    # twelve beats are useful when a full phrase cannot fit the frame budget.
+    counts = range(2, max(2, int((hard_limit - cursor) / period) + 2) + 1, 2)
+    peak = max((float(b.strength) for b in project.analysis.beats), default=1.0) or 1.0
+    local = [float(b.strength) / peak for b in project.analysis.beats
+             if cursor <= b.time <= cursor + 4 * period]
+    energy = sum(local) / len(local) if local else 0.5
+    preferred = preferred * (0.78 if energy >= 0.76 else 1.15 if energy <= 0.36 else 1.0)
+    # Fit the preference to the available budget without forcing the maximum.
+    preferred = min(preferred, max(2.0, (hard_limit - cursor) / period * 0.82))
+    for count in counts:
+        end = phase + (start_tick + count) * period
+        if not cursor + 1.25 < end <= hard_limit + 1e-7:
+            continue
+        frames = nearest_generation_frames(end - cursor + padding, project.max_frames)
+        score = abs(math.log2(count / preferred))
+        if count not in (2, 4, 8, 16, 32):
+            score += 0.24
+        # Favor musically meaningful alternatives over repetitive shot lengths.
+        score += sum(0.48 if f == frames else 0.0 for f in recent_frames[-3:])
+        if any(abs(end - t) <= period * 0.5 for t in bounds):
+            score -= 0.65
+        if project.whisper_timing_enabled and any(abs(end - t) <= period * 0.5 for t in lyric_bounds):
+            score -= 0.35
+        choices.append((score, end))
+    if choices:
+        return min(choices)[1]
+    # If even a two-beat grouping cannot fit, use the last usable beat.
+    tick = math.floor((hard_limit - phase) / period + 1e-8)
+    end = phase + tick * period
+    return end if end > cursor + 1.25 else hard_limit
+
+
 def _candidate_lyric_boundaries(lyrics: Sequence[LyricSegment], duration: float) -> List[float]:
     """Cut after a completed lyric clause, not at arbitrary Whisper segment ends.
 
@@ -1226,10 +1304,18 @@ def build_shot_plan(project: MusicProject) -> List[MusicShot]:
 
     edit_ranges: List[Tuple[float, float]] = []
     cursor = 0.0
+    dance_recent_frames: List[int] = []
+    dance_grid = _dance_grid(project.analysis.beats) if project.dance_timing else (0.0, 0.0)
     while cursor < duration - 0.04:
         hard_limit = min(duration, cursor + usable_edit_max)
         target = min(duration, cursor + target_edit)
-        if use_lyric_timing:
+        if project.dance_timing and dance_grid[0] > 0:
+            end = _choose_next_dance_boundary(cursor, hard_limit, project, dance_grid, lyric_bounds, dance_recent_frames)
+            # Never extend a dance edit beyond its generation budget.
+            end = min(hard_limit, end)
+            if duration <= hard_limit + 1e-7 and duration - end < 1.25:
+                end = duration
+        elif use_lyric_timing:
             end = _choose_next_lyric_boundary(
                 cursor, hard_limit, lyric_bounds, lyric_starts, section_bounds,
                 project.analysis.beats, project, max_frames
@@ -1243,10 +1329,13 @@ def build_shot_plan(project: MusicProject) -> List[MusicShot]:
             )
             if end <= cursor + 1.25 or end > hard_limit + 0.05:
                 end = min(hard_limit, target)
-        if duration - end < 1.0:
+        if duration - end < 1.0 and (not project.dance_timing or duration <= hard_limit + 1e-7):
             end = duration
         if end <= cursor + 0.20:
             end = min(duration, cursor + usable_edit_max)
+        if project.dance_timing:
+            dance_recent_frames.append(nearest_generation_frames(
+                end - cursor + min(cursor, project.head_padding) + project.tail_padding, max_frames))
         edit_ranges.append((round(cursor, 3), round(end, 3)))
         cursor = end
 
@@ -1272,7 +1361,7 @@ def build_shot_plan(project: MusicProject) -> List[MusicShot]:
         # shorter than the MiniMax generation. This is allowed; final trim remains authoritative.
         internal = [
             b for b in all_visual_boundaries
-            if edit_start + 0.30 < b < edit_end - 0.30
+            if frames >= 141 and edit_start + 0.30 < b < edit_end - 0.30
         ]
         lyric_text = _lyrics_overlapping(edit_start, edit_end, lyrics)
         section = _section_at((edit_start + edit_end) * 0.5, project.analysis.sections)
@@ -1589,6 +1678,20 @@ def build_h3_reference_prompt(project: MusicProject, shot: MusicShot, selected_r
     return _build_structured_music_prompt(project, shot, selected_refs)
 
 
+def _enforce_short_clip_continuity(shot: MusicShot, prompt: str) -> str:
+    """Short generations must remain one continuous shot, including restored plans."""
+    if shot.frames >= 141:
+        return prompt
+    shot.internal_cuts = []
+    instruction = "One continuous camera shot throughout the entire clip. No hard cuts, shot changes or scene transitions."
+    if instruction in prompt:
+        return prompt
+    header = re.search(r"(?im)^\[SCENE DESCRIPTION\][ \t]*$", prompt)
+    if header:
+        return prompt[:header.end()] + "\n" + instruction + prompt[header.end():]
+    return prompt.rstrip() + "\n\n" + instruction
+
+
 def build_default_prompt(project: MusicProject, shot: MusicShot) -> str:
     prompt = build_h3_reference_prompt(project, shot, _selected_refs_for_shot(project, shot))
     if _generation_reference_mode(project):
@@ -1599,7 +1702,7 @@ def build_default_prompt(project: MusicProject, shot: MusicShot) -> str:
         except (ValueError, OSError, KeyError):
             # Queue validation reports missing or invalid selections explicitly.
             pass
-    return prompt
+    return _enforce_short_clip_continuity(shot, prompt)
 
 
 def _migrate_saved_creative_pool_prompt(project: MusicProject, shot: MusicShot, saved_prompt: str) -> str:
@@ -1676,12 +1779,14 @@ def build_generation_prompt(project: MusicProject, shot: MusicShot, selected_ref
     saved_prompt = (shot.prompt or "").strip()
     if saved_prompt:
         migrated_prompt = _apply_instrumental_dance_action(project, shot, _apply_duplicate_avoidance(project, _migrate_saved_creative_pool_prompt(project, shot, saved_prompt)))
+        migrated_prompt = _enforce_short_clip_continuity(shot, migrated_prompt)
         if migrated_prompt != saved_prompt:
             # Persist the repaired prompt so the Director view, retries, queue sidecar
             # and subsequent saves all agree on the exact prompt used for generation.
             shot.prompt = migrated_prompt
         return migrated_prompt
     prompt = _apply_instrumental_dance_action(project, shot, _apply_duplicate_avoidance(project, build_h3_reference_prompt(project, shot, selected_refs)))
+    prompt = _enforce_short_clip_continuity(shot, prompt)
     shot.prompt = prompt
     return prompt
 
@@ -2349,15 +2454,20 @@ def _subject_key(path):
     return os.path.normcase(os.path.abspath(str(path)))
 
 
-def _read_subject_description(path):
+def _read_saved_subject_description(path):
+    """None means no valid saved description; an empty string is a saved clear."""
     try:
         data = json.loads(Path(path).with_suffix(".json").read_text(encoding="utf-8"))
         if data.get("subject_description_asset", Path(path).name) != Path(path).name:
-            return ""
-        value = data.get("subject_description", "")
-        return value if isinstance(value, str) else ""
+            return None
+        value = data.get("subject_description")
+        return value if isinstance(value, str) else None
     except (OSError, ValueError, AttributeError):
-        return ""
+        return None
+
+
+def _read_subject_description(path):
+    return _read_saved_subject_description(path) or ""
 
 
 def _save_subject_description(path, description):
@@ -3229,7 +3339,7 @@ class MiniMaxMusicClipWidget(QWidget):
         self.btn_select_all_refs = QPushButton("Select all", self.page_refs)
         self.btn_clear_refs = QPushButton("Clear list", self.page_refs)
         self.btn_restore_generation_refs = QPushButton("Restore from Generation", self.page_refs)
-        self.btn_restore_generation_refs.setToolTip("Restore removed and disabled packs/mods from the Generation tab for this project.")
+        self.btn_restore_generation_refs.setToolTip("Restore removed and disabled packs/mods and reload saved subject descriptions from disk. Saved descriptions replace project copies.")
         self.btn_restore_generation_refs.clicked.connect(self._restore_generation_references)
         self.btn_select_all_refs.setToolTip("Select every reference row so role changes can be applied to the whole selection at once.")
         self.btn_clear_refs.setToolTip("Remove every reference image from the current project reference list.")
@@ -3287,6 +3397,9 @@ class MiniMaxMusicClipWidget(QWidget):
         self.spin_sensitivity = QSpinBox(box); self.spin_sensitivity.setRange(0, 20); self.spin_sensitivity.setValue(10)
         self.spin_sensitivity.setToolTip("Beat detector sensitivity. 0 = strict/fewer peaks, 10 = normal, 20 = loose/more peaks.")
         form.addRow("Beat sensitivity:", self.spin_sensitivity)
+        self.check_dance_timing = QCheckBox("Dance", box)
+        self.check_dance_timing.setToolTip("Prefer 4/4 phrasing and beat-aligned cuts, with varied shot lengths. Off: original timing planner.")
+        form.addRow("Music timing:", self.check_dance_timing)
         self.check_whisper_timing = QCheckBox("Use Whisper lyrics for shot timing", box)
         self.check_whisper_timing.setChecked(True)
         self.check_whisper_timing.setToolTip(
@@ -3553,6 +3666,7 @@ class MiniMaxMusicClipWidget(QWidget):
         self.project.locations_world = self.edit_world.text().strip()
         self.project.camera_choreography = self.edit_camera.text().strip()
         self.project.beat_sensitivity = self.spin_sensitivity.value()
+        self.project.dance_timing = self.check_dance_timing.isChecked()
         self.project.whisper_timing_enabled = self.check_whisper_timing.isChecked()
         self.project.visible_lyric_subtitles = self.check_visible_lyric_subtitles.isChecked()
         self.project.resolution = self.combo_resolution.currentText()
@@ -3584,6 +3698,7 @@ class MiniMaxMusicClipWidget(QWidget):
         self.check_random_seed_per_clip.blockSignals(False)
         self.edit_idea.setPlainText(p.main_idea); self.edit_style.setText(p.style_theme); self.edit_subjects.setPlainText(p.characters_subjects); self.edit_world.setText(p.locations_world); self.edit_camera.setText(p.camera_choreography)
         self.spin_sensitivity.setValue(p.beat_sensitivity)
+        self.check_dance_timing.setChecked(bool(p.dance_timing))
         self.check_whisper_timing.setChecked(bool(getattr(p, "whisper_timing_enabled", True)))
         self.check_visible_lyric_subtitles.setChecked(bool(getattr(p, "visible_lyric_subtitles", False)))
         self.combo_resolution.setCurrentText(p.resolution if p.resolution in RESOLUTION_PRESETS else "832 × 480")
@@ -3755,7 +3870,7 @@ class MiniMaxMusicClipWidget(QWidget):
         self.project = MusicProject(output_dir=str(OUTPUT_ROOT))
         for name in (
             "resolution", "aspect", "max_frames", "head_padding", "tail_padding",
-            "phrase_snap_tolerance", "beat_sensitivity", "whisper_timing_enabled", "visible_lyric_subtitles", "random_seed_per_clip",
+            "phrase_snap_tolerance", "beat_sensitivity", "dance_timing", "whisper_timing_enabled", "visible_lyric_subtitles", "random_seed_per_clip",
             "use_generation_refpacks", "use_generation_refmods", "randomize_reference_characters", "fixed_cast_prompt_mode", "help_avoid_duplicates", "unlimited_random_references", "single_character_reference_per_clip",
         ):
             setattr(self.project, name, getattr(old, name))
@@ -3917,10 +4032,22 @@ class MiniMaxMusicClipWidget(QWidget):
         if not mode:
             return
         self._capture_reference_descriptions()
+        # Explicit restore reloads saved descriptions, even when the selected
+        # paths have not changed. Project copies otherwise shadow the sidecars.
+        try:
+            cfg = self._refresh_generation_settings_snapshot()
+            rows = _generation_subject_rows(self.project, mode, list(cfg.get(mode) or []))
+        except (OSError, ValueError, KeyError) as exc:
+            QMessageBox.warning(self, "Could not restore references", str(exc))
+            return
+        for path, _role in rows:
+            saved = _read_saved_subject_description(path)
+            if saved is not None:
+                self.project.subject_descriptions[_subject_key(path)] = saved
         self.project.generation_reference_disabled.pop(mode, None)
         self.project.generation_reference_removed.pop(mode, None)
         self._populate_refs()
-        self.status.setText("References restored. Rebuild H3 Ref2VA prompts before generating.")
+        self.status.setText("References and saved subject descriptions restored. Rebuild H3 Ref2VA prompts before generating.")
 
     def _remove_reference(self) -> None:
         rows = sorted({i.row() for i in self.refs_table.selectedIndexes()}, reverse=True)
@@ -4334,6 +4461,8 @@ class MiniMaxMusicClipWidget(QWidget):
         dur = a.duration or (probe_duration(self.project.audio_path) if self.project.audio_path else 0.0)
         self.label_duration.setText(f"Duration: {_fmt_time(dur)} ({dur:.2f} s)" if dur else "Duration: not analyzed")
         mode = "Whisper lyric timing" if (self.project.whisper_timing_enabled and self.project.lyrics) else ("Lyrics loaded / default timing" if self.project.lyrics else "Instrumental/default timing")
+        if self.project.dance_timing:
+            mode = "Dance / beat-priority timing"
         self.analysis_summary.setText(f"{mode} • {len(a.beats)} beat candidates • {len(a.sections)} energy sections • {len(self.project.lyrics)} cleaned Whisper phrases")
         self.lyrics_table.setRowCount(0)
         for seg in self.project.lyrics:
@@ -4371,6 +4500,8 @@ class MiniMaxMusicClipWidget(QWidget):
         self.shot_table.blockSignals(True); self.shot_table.setRowCount(0)
         select_row = -1
         for shot in self.project.shots:
+            if shot.frames < 141:
+                shot.internal_cuts = []
             r = self.shot_table.rowCount(); self.shot_table.insertRow(r)
             values = [
                 str(shot.index), f"{_fmt_time(shot.edit_start)} – {_fmt_time(shot.edit_end)}", f"{shot.edit_duration:.2f}s",
