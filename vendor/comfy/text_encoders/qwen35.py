@@ -212,7 +212,12 @@ class GatedDeltaNet(nn.Module):
         mixed_qkv = mixed_qkv.transpose(1, 2)  # [B, seq_len, conv_dim]
         query, key, value = mixed_qkv.split([self.key_dim, self.key_dim, self.value_dim], dim=-1)
         beta = b.sigmoid()
-        g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias.float())
+        # These standalone parameters bypass ops.Linear's offload-aware casting.
+        # Copy only the small per-head vectors to the activation device; leave
+        # their original storage under the model patcher's residency control.
+        a_log = comfy.model_management.cast_to_device(self.A_log, a.device, torch.float32)
+        dt_bias = comfy.model_management.cast_to_device(self.dt_bias, a.device, torch.float32)
+        g = -a_log.exp() * F.softplus(a.float() + dt_bias)
 
         # Delta rule
         if use_recurrent:
@@ -724,6 +729,9 @@ class Qwen35Tokenizer(sd1_clip.SDTokenizer):
     def __init__(self, embedding_directory=None, tokenizer_data={}, embedding_size=2048, embedding_key="qwen35_2b"):
         from transformers import Qwen2Tokenizer
         tokenizer_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "qwen35_tokenizer")
+        if not os.path.isfile(os.path.join(tokenizer_path, "vocab.json")):
+            from runtime.platos_key.config import TOKENIZER_DIR
+            tokenizer_path = str(TOKENIZER_DIR)
         super().__init__(tokenizer_path, pad_with_end=False, embedding_directory=embedding_directory, embedding_size=embedding_size, embedding_key=embedding_key, tokenizer_class=Qwen2Tokenizer,
             has_start_token=False, has_end_token=False, pad_to_max_length=False, max_length=99999999, min_length=1, pad_token=248044, tokenizer_data=tokenizer_data)
 
