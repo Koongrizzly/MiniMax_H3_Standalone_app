@@ -729,6 +729,7 @@ class MusicProject:
     visible_lyric_subtitles: bool = False
     job_seed: int = -1
     random_seed_per_clip: bool = False
+    subject_descriptions: Dict[str, str] = field(default_factory=dict)
     use_generation_refpacks: bool = False
     use_generation_refmods: bool = False
     steps: int = 15
@@ -1592,6 +1593,7 @@ def build_default_prompt(project: MusicProject, shot: MusicShot) -> str:
         try:
             mode, paths, _ = _selected_generation_assets(project)
             prompt = _apply_generation_cast_direction(project, shot, prompt, mode, paths)
+            prompt = _insert_generation_descriptions(project, mode, paths, prompt)
         except (ValueError, OSError, KeyError):
             # Queue validation reports missing or invalid selections explicitly.
             pass
@@ -2341,6 +2343,91 @@ def _effective_generation_settings(project: MusicProject) -> Dict[str, Any]:
     return cfg
 
 
+def _subject_key(path):
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _read_subject_description(path):
+    try:
+        data = json.loads(Path(path).with_suffix(".json").read_text(encoding="utf-8"))
+        if data.get("subject_description_asset", Path(path).name) != Path(path).name:
+            return ""
+        value = data.get("subject_description", "")
+        return value if isinstance(value, str) else ""
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def _save_subject_description(path, description):
+    sidecar = Path(path).with_suffix(".json")
+    data = json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.exists() else {}
+    if not isinstance(data, dict):
+        raise ValueError("Existing JSON is not an object; cannot safely update it.")
+    owner = data.get("subject_description_asset")
+    if owner and owner != Path(path).name:
+        raise ValueError(f"This JSON description already belongs to {owner}.")
+    data["subject_description_asset"] = Path(path).name
+    data["subject_description"] = description
+    tmp = sidecar.with_name(sidecar.name + ".subject.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, sidecar)
+
+
+def _generation_subject_rows(project, mode, paths):
+    if mode == "refpacks":
+        try:
+            from helpers.refpacks import expand, header
+        except ModuleNotFoundError:
+            from refpacks import expand, header
+        return [(str(p), header(p)[0]["role"]) for p in expand(paths)]
+    rows = []
+    for path in paths:
+        p = Path(path)
+        with p.open("rb") as f:
+            size = int.from_bytes(f.read(8), "little")
+            if not 0 < size <= 16 * 1024 * 1024:
+                raise ValueError(f"Invalid RefMod header: {path}")
+            meta = json.loads(f.read(size)).get("__metadata__", {})
+        raw = meta.get("refmod_meta") or meta.get("audio_refmod_meta")
+        info = json.loads(raw) if raw else json.loads(p.with_suffix(".json").read_text(encoding="utf-8"))
+        rows.append((str(p), "Audio" if info.get("kind") == "audio" else "Character"))
+    return rows
+
+
+def _generation_description_lines(project, mode, paths):
+    lines = []
+    if mode == "refpacks":
+        try:
+            from helpers.refpacks import plan
+        except ModuleNotFoundError:
+            from refpacks import plan
+        mapping, _, _ = plan(paths, "", False, False, 0, 0, 1)
+        rows = [(str(path), f"<{label}>" if label.startswith("Subject ") else ", ".join(markers))
+                for path, meta, entries, label, markers in mapping]
+    else:
+        counts = {"Subject": 0, "Audio": 0}
+        rows = []
+        for path, role in _generation_subject_rows(project, mode, paths):
+            alias = "Subject" if role == "Character" else "Audio"
+            counts[alias] += 1
+            rows.append((path, f"<{alias} {counts[alias]}>"))
+    for path, label in rows:
+        desc = project.subject_descriptions.get(_subject_key(path), _read_subject_description(path))
+        desc = re.sub(r"\s+", " ", desc).strip()
+        if desc:
+            lines.append(f"{label}: {desc}")
+    return lines
+
+
+def _insert_generation_descriptions(project, mode, paths, prompt):
+    # Separate managed section so manual Director subject definitions remain untouched.
+    prompt = re.sub(r"(?im)^\[SUBJECT DESCRIPTIONS\][ \t]*\n[\s\S]*?(?=^\[[^\n]+\][ \t]*$|\Z)", "", prompt)
+    lines = _generation_description_lines(project, mode, paths)
+    if not lines:
+        return prompt
+    return "[SUBJECT DESCRIPTIONS]\n" + "\n".join(lines) + "\n\n" + prompt
+
+
 def _generation_reference_mode(project: MusicProject) -> str:
     if getattr(project, "use_generation_refpacks", False):
         return "refpacks"
@@ -2456,27 +2543,13 @@ def _music_reference_payload(project: MusicProject, prompt: str, selected, shot=
     # New pack/mod plans have empty image and subject sections by design.
     pattern = r"(?im)^\[(?:REFERENCE IMAGES|REFERENCES|SUBJECTS)\][ \t]*\n(.*?)(?=^\[[^\n]+\][ \t]*$|\Z)"
     pattern = pattern.replace("(.*?)", r"([\s\S]*?)")
-    subject_descriptions = {}
-    for block in re.finditer(pattern, prompt):
-        content = block.group(1).strip()
-        if not content:
-            continue
-        if mode != "refpacks" or not block.group(0).upper().startswith("[SUBJECTS]"):
-            raise ValueError("Existing reference definitions cannot be used in this reference mode.")
-        for line in content.splitlines():
-            if not line.strip():
-                continue
-            match = re.fullmatch(r"<Subject ([1-9]\d*)>:[ \t]*(\S.*)", line.strip())
-            if not match or re.search(r"<(?:Picture|Video|Audio|Subject)\s+\d+>", match.group(2), re.I):
-                raise ValueError("RefPack subject descriptions must use '<Subject N>: description' without media-slot references.")
-            number = int(match.group(1))
-            if number in subject_descriptions:
-                raise ValueError(f"Duplicate description for Subject {number}.")
-            subject_descriptions[number] = match.group(2)
+    if any(m.group(1).strip() for m in re.finditer(pattern, prompt)):
+        raise ValueError("This Director prompt contains existing reference definitions. Rebuild prompts for the selected reference mode, or remove the old reference/subject definitions manually.")
     prompt = re.sub(pattern, "", prompt).strip()
     if shot is not None:
         prompt = _apply_generation_cast_direction(project, shot, prompt, mode, paths)
         prompt = prompt.replace("Cast direction (automatic): ", "")
+    prompt = re.sub(r"(?im)^\[SUBJECT DESCRIPTIONS\][ \t]*\n[\s\S]*?(?=^\[[^\n]+\][ \t]*$|\Z)", "", prompt)
     # Music Creator's Audio 1 always means the locked song, even if packs/voice mods precede it.
     prompt = re.sub(r"(?i)<?\bAudio\s+1\b>?", f"<Audio {audio_offset + 1}>", prompt)
     cfg = _effective_generation_settings(project)
@@ -2484,7 +2557,7 @@ def _music_reference_payload(project: MusicProject, prompt: str, selected, shot=
         args = [arg for path in paths for arg in ("--refmod", path)]
         if cfg.get("refmod_qwen_vision", False):
             args.append("--refmod-qwen-vision")
-        return prompt, args
+        return _insert_generation_descriptions(project, mode, paths, prompt).replace("[SUBJECT DESCRIPTIONS]", "[SUBJECTS]"), args
     try:
         from helpers.refpacks import plan
     except ModuleNotFoundError:
@@ -2492,16 +2565,19 @@ def _music_reference_payload(project: MusicProject, prompt: str, selected, shot=
     # Keep Music Creator's style, scene and soundscape blocks intact rather than
     # nesting a complete structured prompt inside the compiler's scene block.
     _, compiled, _ = plan(paths, prompt, bool(cfg.get("refpack_auto_outfit", True)), False, 0, 0, 1)
-    for number, description in subject_descriptions.items():
-        subject_pattern = rf"(?m)^<Subject {number}> is the character shown in ([^\n]+?)\. Preserve identity and facial features\.$"
-        def describe_subject(match):
-            return f"<Subject {number}>: {description} Reference identity: {match.group(1)}."
-        compiled, replaced = re.subn(subject_pattern, describe_subject, compiled)
-        if replaced != 1:
-            raise ValueError(f"Description refers to missing RefPack Subject {number}.")
     prefix, separator, body = compiled.partition("[SCENE DESCRIPTION]\n")
     if separator and re.search(r"(?im)^\[SCENE DESCRIPTION\]", body):
         compiled = prefix + body
+    for line in _generation_description_lines(project, mode, paths):
+        label, _, detail = line.partition(": ")
+        # Keep the compiler's explicit picture-to-subject bindings, adding the
+        # description to the same definition instead of defining subjects twice.
+        if label.startswith("<Subject "):
+            pattern = r"(?m)^" + re.escape(label) + r" is the character shown in [^\n]+$"
+            compiled, found = re.subn(pattern, lambda m: m.group(0) + " " + detail, compiled, count=1)
+            if found:
+                continue
+        compiled = compiled.replace("[SUBJECTS]\n", "[SUBJECTS]\n" + line + "\n", 1)
     # Already compiled and validated; prevent the worker compiling it a second time.
     plan(paths, compiled, False, True, 0, 0, 1)
     return compiled, [arg for path in paths for arg in ("--refpack", path)] + ["--refpack-raw"]
@@ -3056,7 +3132,7 @@ class MiniMaxMusicClipWidget(QWidget):
         info = QLabel(
             "Choose what each image is for, MiniMax then receives the correct <Subject N> and  <Picture N> relationship automatically.  "
             "Tip use transparent refs with only 1 full body shot for the best results, reference sheets don't always get used properly in here.  "
-            "Always add a character/image description to avoid generic results, if you want somebody to play guitar it should be in the description."
+            "Always add a subject description to avoid generic results, if you want somebody to play guitar it should be in the description."
             "With Randomize off, all enabled cast/other refs are included, up to 9 in total, and multiple background locations rotate between shots. "
             " With Randomize on, each shot can use a different subset. (randomize allows unlimited refs and backgrounds)",
             body,
@@ -3105,11 +3181,11 @@ class MiniMaxMusicClipWidget(QWidget):
         lay.addWidget(self.check_unlimited_random_refs)
         self.check_randomize_ref_characters.toggled.connect(self._update_unlimited_random_ref_controls)
         self.check_unlimited_random_refs.toggled.connect(self._update_unlimited_random_ref_controls)
-        self.refs_table = QTableWidget(0, 6, body)
+        self.refs_table = QTableWidget(0, 7, body)
         # Put the useful editable fields first. Long filenames/paths are supporting
         # metadata and must never consume the reference tab at the expense of role
         # and identity/purpose descriptions.
-        self.refs_table.setHorizontalHeaderLabels(["Use", "Preview", "Reference role", "Character / image description", "Name", "Path"])
+        self.refs_table.setHorizontalHeaderLabels(["Use", "Preview", "Reference role", "Subject description", "Name", "Path", "Save"])
         header = self.refs_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.Fixed)
@@ -3121,6 +3197,7 @@ class MiniMaxMusicClipWidget(QWidget):
         header.resizeSection(4, 180)
         header.setSectionResizeMode(5, QHeaderView.Fixed)
         header.resizeSection(5, 150)
+        header.setSectionResizeMode(6, QHeaderView.ResizeToContents)
         self.refs_table.setWordWrap(True)
         self.refs_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.refs_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -3145,9 +3222,18 @@ class MiniMaxMusicClipWidget(QWidget):
         self.btn_clear_refs.clicked.connect(self._clear_reference_list)
         self.check_use_refpacks.toggled.connect(lambda checked: self._generation_reference_mode_changed("refpacks", checked))
         self.check_use_refmods.toggled.connect(lambda checked: self._generation_reference_mode_changed("refmods", checked))
+        self._displayed_reference_mode = ""
+        self._displayed_reference_signature = None
         self._update_generation_reference_controls()
+        self._reference_refresh_timer = QTimer(self)
+        self._reference_refresh_timer.setInterval(1200)
+        self._reference_refresh_timer.timeout.connect(self._refresh_generation_reference_rows)
+        self._reference_refresh_timer.start()
 
     def _generation_reference_mode_changed(self, mode, checked):
+        self._capture_reference_descriptions()
+        if not self._displayed_reference_mode:
+            self.project.references = self._refs_from_table()
         if checked:
             other = self.check_use_refmods if mode == "refpacks" else self.check_use_refpacks
             other.blockSignals(True)
@@ -3156,6 +3242,7 @@ class MiniMaxMusicClipWidget(QWidget):
         self.project.use_generation_refpacks = self.check_use_refpacks.isChecked()
         self.project.use_generation_refmods = self.check_use_refmods.isChecked()
         self._update_generation_reference_controls()
+        self._populate_refs()
 
     def _update_generation_reference_controls(self):
         packs = self.check_use_refpacks.isChecked()
@@ -3164,7 +3251,7 @@ class MiniMaxMusicClipWidget(QWidget):
         name = "refpack" if packs else "refmod"
         self.generation_reference_hint.setText(f"Create/select {name} in the main GrizzlyMax 'Generation' tab to use {name}(s).")
         self.generation_reference_hint.setVisible(active)
-        for widget in (self.refs_table, self.btn_add_ref, self.btn_add_ref_folder,
+        for widget in (self.btn_add_ref, self.btn_add_ref_folder,
                        self.btn_remove_ref, self.btn_select_all_refs, self.btn_clear_refs,
                        self.check_randomize_ref_characters, self.check_single_character_ref,
                        self.check_unlimited_random_refs):
@@ -3462,7 +3549,10 @@ class MiniMaxMusicClipWidget(QWidget):
         self.project.randomize_reference_characters = bool(self.check_randomize_ref_characters.isChecked())
         self.project.unlimited_random_references = bool(self.project.randomize_reference_characters and self.check_unlimited_random_refs.isChecked())
         self.project.single_character_reference_per_clip = bool(self.check_single_character_ref.isChecked())
+        self._capture_reference_descriptions()
         self.project.references = self._refs_from_table()
+        if _generation_reference_mode(self.project):
+            self._refresh_generation_settings_snapshot()
 
     def _sync_ui_from_project(self) -> None:
         p = self.project
@@ -3753,7 +3843,7 @@ class MiniMaxMusicClipWidget(QWidget):
             norm = os.path.normcase(os.path.abspath(path))
             if norm in existing:
                 continue
-            current.append(ReferenceAsset(name=Path(path).stem, kind="Character", path=str(path)))
+            current.append(ReferenceAsset(name=Path(path).stem, kind="Character", path=str(path), description=_read_subject_description(path)))
             existing.add(norm)
             added += 1
         self.project.references = current
@@ -3822,13 +3912,61 @@ class MiniMaxMusicClipWidget(QWidget):
             combo.blockSignals(False)
         self.project.references = self._refs_from_table()
 
+    def _capture_reference_descriptions(self):
+        if not getattr(self, "_displayed_reference_mode", ""):
+            return
+        for row in range(self.refs_table.rowCount()):
+            path, desc = self.refs_table.item(row, 5), self.refs_table.item(row, 3)
+            if path and desc:
+                self.project.subject_descriptions[_subject_key(path.text())] = desc.text().strip()
+
+    def _refresh_generation_reference_rows(self):
+        mode = _generation_reference_mode(self.project)
+        if not mode or not self.isVisible():
+            return
+        if self.refs_table.state() == QAbstractItemView.State.EditingState:
+            return
+        cfg = self._read_main_gui_generation_settings()
+        signature = (mode, tuple(cfg.get(mode) or []))
+        if signature != self._displayed_reference_signature:
+            self._capture_reference_descriptions()
+            self._populate_refs()
+
+    def _save_reference_row(self, button):
+        for row in range(self.refs_table.rowCount()):
+            if self.refs_table.cellWidget(row, 6) is button:
+                try:
+                    path = self.refs_table.item(row, 5).text()
+                    desc = self.refs_table.item(row, 3).text().strip()
+                    _save_subject_description(path, desc)
+                    self._capture_reference_descriptions()
+                    if not self._displayed_reference_mode:
+                        self.project.references = self._refs_from_table()
+                    self.status.setText(f"Saved subject description: {Path(path).with_suffix('.json')}")
+                except (OSError, ValueError) as exc:
+                    QMessageBox.warning(self, "Could not save subject description", str(exc))
+                return
+
     def _populate_refs(self) -> None:
+        mode = _generation_reference_mode(self.project)
+        self._displayed_reference_mode = mode
         self.refs_table.blockSignals(True); self.refs_table.setRowCount(0)
         # The table is the editable project reference pool. In unlimited-random
         # mode it must display the *entire* pool; otherwise the first UI refresh
         # would silently collapse the project back to nine refs. MiniMax still
         # receives at most nine refs per individual shot in auto_assign_references().
         visible_refs = self.project.references if self._unlimited_random_refs_enabled() else self.project.references[:9]
+        if mode:
+            cfg = self._refresh_generation_settings_snapshot()
+            paths = list(cfg.get(mode) or [])
+            self._displayed_reference_signature = (mode, tuple(paths))
+            try:
+                visible_refs = [ReferenceAsset(name=Path(path).stem, kind=role, path=path,
+                    description=self.project.subject_descriptions.get(_subject_key(path), _read_subject_description(path)))
+                    for path, role in _generation_subject_rows(self.project, mode, paths)]
+            except (OSError, ValueError, KeyError) as exc:
+                visible_refs = []
+                self.generation_reference_hint.setText(f"Could not read selected references: {exc}")
         for ref in visible_refs:
             row = self.refs_table.rowCount(); self.refs_table.insertRow(row); self.refs_table.setRowHeight(row, 92)
             use = QTableWidgetItem(""); use.setFlags(use.flags() | Qt.ItemIsUserCheckable); use.setCheckState(Qt.Checked if ref.enabled else Qt.Unchecked); self.refs_table.setItem(row, 0, use)
@@ -3842,7 +3980,12 @@ class MiniMaxMusicClipWidget(QWidget):
             self.refs_table.setCellWidget(row, 1, preview)
             role_combo = QComboBox(self.refs_table)
             role_combo.addItems(list(REFERENCE_TYPES))
-            role_combo.setCurrentText(_normalise_reference_kind(ref.kind))
+            if mode and role_combo.findText(ref.kind) < 0:
+                role_combo.addItem(ref.kind)
+            role_combo.setCurrentText(ref.kind if mode else _normalise_reference_kind(ref.kind))
+            role_combo.setEnabled(not mode)
+            if mode:
+                use.setFlags(use.flags() & ~Qt.ItemIsUserCheckable & ~Qt.ItemIsEditable)
             role_combo.setToolTip(
                 "Character = reusable person/identity. Background / Location = recurring environment. Object / Prop = reusable item. "
                 "Style / Mood = visual treatment. Picture / Composition anchor = use the image itself as framing/keyframe/shot-planning guidance. "
@@ -3850,15 +3993,22 @@ class MiniMaxMusicClipWidget(QWidget):
             )
             role_combo.currentTextChanged.connect(lambda value, r=row: self._reference_role_changed(r, value))
             self.refs_table.setCellWidget(row, 2, role_combo)
-            desc_item = QTableWidgetItem(ref.description)
+            desc_item = QTableWidgetItem(ref.description or (_read_subject_description(ref.path) if not mode else ""))
             desc_item.setToolTip(ref.description or "For characters: describe the individual appearance/identity traits that should stay distinct from other refs.")
             self.refs_table.setItem(row, 3, desc_item)
             name_item = QTableWidgetItem(ref.name); name_item.setToolTip(ref.name)
             path_item = QTableWidgetItem(ref.path); path_item.setToolTip(ref.path)
+            name_item.setFlags(name_item.flags() & ~Qt.ItemIsEditable)
+            path_item.setFlags(path_item.flags() & ~Qt.ItemIsEditable)
             self.refs_table.setItem(row, 4, name_item); self.refs_table.setItem(row, 5, path_item)
+            save = QPushButton("Save", self.refs_table)
+            save.clicked.connect(lambda checked=False, b=save: self._save_reference_row(b))
+            self.refs_table.setCellWidget(row, 6, save)
         self.refs_table.blockSignals(False)
 
     def _refs_from_table(self) -> List[ReferenceAsset]:
+        if getattr(self, "_displayed_reference_mode", ""):
+            return self.project.references
         refs: List[ReferenceAsset] = []
         for row in range(self.refs_table.rowCount()):
             def txt(col): return self.refs_table.item(row, col).text().strip() if self.refs_table.item(row, col) else ""

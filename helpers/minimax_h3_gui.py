@@ -788,16 +788,95 @@ class FolderRow(QWidget):
     def path(self): return self.edit.text().strip()
 
 
+def _read_subject_description(path):
+    try:
+        data = json.loads(Path(path).with_suffix(".json").read_text(encoding="utf-8"))
+        if data.get("subject_description_asset", Path(path).name) != Path(path).name:
+            return ""
+        value = data.get("subject_description", "")
+        return value if isinstance(value, str) else ""
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def _save_subject_description(path, description):
+    sidecar = Path(path).with_suffix(".json")
+    data = json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.exists() else {}
+    if not isinstance(data, dict):
+        raise ValueError("Existing JSON is not an object; cannot safely update it.")
+    owner = data.get("subject_description_asset")
+    if owner and owner != Path(path).name:
+        raise ValueError(f"This JSON description already belongs to {owner}.")
+    data["subject_description_asset"] = Path(path).name
+    data["subject_description"] = description
+    tmp = sidecar.with_name(sidecar.name + ".subject.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, sidecar)
+
+
+def _subject_mod_role(path):
+    p = Path(path)
+    with p.open('rb') as f:
+        n = int.from_bytes(f.read(8), 'little')
+        if not 0 < n <= 16 * 1024 * 1024:
+            raise ValueError(f'Invalid RefMod header: {p.name}')
+        meta = json.loads(f.read(n)).get('__metadata__', {})
+    raw = meta.get('refmod_meta') or meta.get('audio_refmod_meta')
+    info = json.loads(raw) if raw else json.loads(p.with_suffix('.json').read_text(encoding='utf-8'))
+    return 'Audio' if info.get('kind') == 'audio' else 'Subject'
+
+
+def _merge_subject_descriptions(prompt, rows):
+    # Replace only matching definition lines, never scene/action text.
+    # Rows contain (label, reference markers, saved description).
+    if not rows:
+        return prompt
+    result = prompt
+    missing = []
+    for label, markers, description in rows:
+        description = re.sub(r'\s+', ' ', description).strip()
+        if not description:
+            continue
+        binding = (' Shown in ' + ', '.join(markers) + '.') if markers else ''
+        line = f'{label}: {description}{binding}'
+        found = False
+        def update_section(match):
+            nonlocal found
+            body = match.group(2)
+            pattern = r'(?im)^[ \t]*' + re.escape(label) + r'[ \t]*(?::|is\b)[^\n]*'
+            body, count = re.subn(pattern, lambda _: line, body)
+            found = found or bool(count)
+            return match.group(1) + body
+        result = re.sub(r'(?im)(^\[(?:SUBJECTS|SUBJECT DESCRIPTIONS)\][ \t]*\n)([\s\S]*?)(?=^\[[^\n]+\][ \t]*$|\Z)', update_section, result)
+        if not found:
+            missing.append(line)
+    if missing:
+        heading = re.search(r'(?im)^\[SUBJECT DESCRIPTIONS\][ \t]*\n', result)
+        if heading:
+            result = result[:heading.end()] + '\n'.join(missing) + '\n' + result[heading.end():]
+        else:
+            result = '[SUBJECT DESCRIPTIONS]\n' + '\n'.join(missing) + '\n\n' + result
+    return result
+
+
 class RefList(QWidget):
-    def __init__(self, title, filt, max_items, parent=None, ordered_slots=False):
+    def __init__(self, title, filt, max_items, parent=None, ordered_slots=False, description_kind=None):
         super().__init__(parent); self.filt = filt; self.max_items = max_items
         self.ordered_slots = bool(ordered_slots)
+        self.description_kind = description_kind
         self.preview_dialog = None
         lay = QVBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0)
         top = QHBoxLayout(); top.addWidget(QLabel(title)); top.addStretch()
         add = QPushButton("Add…"); rem = QPushButton("Remove"); prev = QPushButton("Preview"); full = QPushButton("Fullscreen")
         add.clicked.connect(self.add); rem.clicked.connect(self.remove); prev.clicked.connect(self.preview_selected); full.clicked.connect(self.preview_selected_fullscreen)
-        top.addWidget(add); top.addWidget(rem); top.addWidget(prev); top.addWidget(full)
+        top.addWidget(add); top.addWidget(rem)
+        if description_kind not in ('refpacks', 'refmods'):
+            top.addWidget(prev); top.addWidget(full)
+        if description_kind:
+            desc = QPushButton("Add subject description")
+            desc.setToolTip("Edit and save a reusable subject description beside the selected reference file.")
+            desc.clicked.connect(self._edit_subject_description)
+            top.addWidget(desc)
         if self.ordered_slots:
             up = QPushButton("Move up"); down = QPushButton("Move down")
             up.setToolTip("Move selected RefMod one slot earlier. Visual slots map to <Subject 1>, <Subject 2>, ...")
@@ -815,8 +894,43 @@ class RefList(QWidget):
         self.list.setIconSize(QSizeF(92, 92).toSize())
         self.list.setWordWrap(True)
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.list.itemDoubleClicked.connect(lambda _it: self.preview_selected())
+        self.list.itemDoubleClicked.connect(lambda _it: self._edit_subject_description() if self.description_kind in ("refpacks", "refmods") else self.preview_selected())
         lay.addWidget(self.list)
+
+    def _edit_subject_description(self):
+        path = self._selected_path()
+        if not path:
+            QMessageBox.information(self, "Subject description", "Select a reference first.")
+            return
+        try:
+            if self.description_kind == 'refpacks' and Path(path).suffix.lower() == '.json':
+                from helpers.refpacks import expand
+                children = expand([path])
+                if not children:
+                    return
+                choices = [str(p) for p in children]
+                path, ok = QInputDialog.getItem(self, "Bundle member", "Select a pack to describe:", choices, 0, False)
+                if not ok:
+                    return
+            dlg = QDialog(self)
+            dlg.setWindowTitle("Subject description")
+            dlg.resize(620, 260)
+            layout = QVBoxLayout(dlg)
+            name = QLabel(Path(path).name); name.setWordWrap(True); layout.addWidget(name)
+            edit = QPlainTextEdit(_read_subject_description(path))
+            edit.setPlaceholderText("Describe identity, appearance, clothing or distinguishing features.")
+            layout.addWidget(edit)
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+            def save():
+                try:
+                    _save_subject_description(path, edit.toPlainText().strip())
+                except Exception as exc:
+                    QMessageBox.warning(dlg, "Cannot save description", str(exc)); return
+                dlg.accept()
+            buttons.accepted.connect(save); buttons.rejected.connect(dlg.reject)
+            layout.addWidget(buttons); dlg.exec()
+        except Exception as exc:
+            QMessageBox.warning(self, "Subject description", str(exc))
 
     def _make_item(self, path):
         item = QListWidgetItem(Path(path).name)
@@ -1643,6 +1757,10 @@ class MainWindow(QMainWindow):
         self.create_batch_button.setToolTip("Build and save a Ref2VA batch or add it to the queue.")
         self.create_batch_button.clicked.connect(self._create_generation_batch)
         batch_row.addWidget(self.create_batch_button)
+        insert_desc = QPushButton("Insert subject descriptions")
+        insert_desc.setToolTip("Load saved descriptions for selected reference images, RefMods and RefPacks. Update matching subject definitions or insert missing descriptions. If none are saved, leave the prompt unchanged.")
+        insert_desc.clicked.connect(self._insert_subject_descriptions)
+        batch_row.addWidget(insert_desc)
         batch_row.addStretch()
         pgl.addLayout(batch_row)
         pgl.addWidget(self.prompt); v.addWidget(pg)
@@ -1702,7 +1820,7 @@ class MainWindow(QMainWindow):
         note = QLabel("Prompt tags follow the native order: <Picture 1..9>, <Audio n> paired before <Video n>, then standalone <Audio n>."); note.setWordWrap(True); rfl.addWidget(note); self.ref2va_raw_note = note
         self.ref_size = QComboBox(); self.ref_size.addItems(["match", "max"])
         rs = QFormLayout(); self.ref2va_size_label = QLabel("Reference image size"); rs.addRow(self.ref2va_size_label, self.ref_size); rfl.addLayout(rs)
-        self.ref_images = RefList("Reference images (max 9)", "Images (*.png *.jpg *.jpeg *.webp *.bmp)", 9)
+        self.ref_images = RefList("Reference images (max 9)", "Images (*.png *.jpg *.jpeg *.webp *.bmp)", 9, description_kind="images")
         self.ref_videos = RefList("Reference videos (max 3; soundtrack extracted when present)", "Video (*.mp4 *.mov *.mkv *.webm *.avi)", 3)
         self.ref_audios = RefList("Standalone reference audio (max 3)", "Audio (*.wav *.mp3 *.flac *.m4a *.aac *.ogg)", 3)
         self.lock_source_audio = QCheckBox("Use Audio 1 as exact source / output")
@@ -1715,7 +1833,7 @@ class MainWindow(QMainWindow):
         rfl.addWidget(self.ref_images); rfl.addWidget(self.ref_videos); rfl.addWidget(self.ref_audios); rfl.addWidget(self.lock_source_audio);
         # RefMod experimental opt-in: preserves original raw image/video/audio references.
         # Credits: Luisa (luisacaotica) original RefMod; Gary's integration/testing with ChatGPT.
-        self.refmods = RefList("Saved H3 RefMods (experimental; max 8)", "H3 RefMods (*.safetensors)", 8, ordered_slots=True)
+        self.refmods = RefList("Saved H3 RefMods (experimental; max 8)", "H3 RefMods (*.safetensors)", 8, ordered_slots=True, description_kind="refmods")
         self.refmods.setToolTip("Select saved visual and/or audio RefMods. A separate voice RefMod can accompany a visual RefMod. Qwen3-VL visual reference reconstruction can be enabled for improved character identity; voice identity is experimental.")
         self.refmod_create_button = QPushButton("Create RefMod from images / 360 video...")
         self.refmod_create_button.setToolTip("Uses the existing H3 video VAE to save a Full Reference identity RefMod. No diffusion model or training required.")
@@ -1752,7 +1870,7 @@ class MainWindow(QMainWindow):
         rfl.addWidget(self.refmod_assignment_hint)
         self.refpack_group = QGroupBox("Native H3 RefPacks (experimental)")
         rp = QVBoxLayout(self.refpack_group)
-        self.refpacks = RefList("Selected packs / bundles (ordered)", "Native RefPacks (*.safetensors *.json)", 15, ordered_slots=True)
+        self.refpacks = RefList("Selected packs / bundles (ordered)", "Native RefPacks (*.safetensors *.json)", 15, ordered_slots=True, description_kind="refpacks")
         rp.addWidget(self.refpacks)
         buttons = QHBoxLayout()
         self.refpack_create_button = QPushButton("Create RefPack…")
@@ -7878,6 +7996,55 @@ exit /b %RC%
             # Built-in/browser-only backends do not hold a local model in this app.
         except Exception as exc:
             self.append_log(f"[LLM] Automatic Prompt Builder model unload warning: {exc}\n")
+
+    def _insert_subject_descriptions(self):
+        try:
+            mode = self.mode.currentIndex()
+            if mode != 2 and not (mode == 0 and self.t2va_use_refmods.isChecked()):
+                return
+            prompt = self.prompt.toPlainText()
+            rows = []
+            packs = self.refpacks.paths() if mode == 2 else []
+            mods = self.refmods.paths()
+            image_offset = 0
+            if packs and mods:
+                raise ValueError("RefPacks and RefMods cannot be mixed.")
+            if packs:
+                from helpers.refpacks import expand, header
+                counts = {}; media = {'image': 0, 'video': 0, 'audio': 0}
+                for path in expand(packs):
+                    meta, entries = header(path)
+                    role = 'Subject' if meta['role'] == 'Character' else meta['role']
+                    counts[role] = counts.get(role, 0) + 1
+                    markers = []
+                    for e in entries:
+                        kind = e['kind']; media[kind] += 1
+                        markers.append(f"<{dict(image='Picture', video='Video', audio='Audio')[kind]} {media[kind]}>")
+                    label = f'<Subject {counts[role]}>' if role == 'Subject' else ', '.join(markers)
+                    rows.append((label, markers if role == 'Subject' else [], _read_subject_description(path)))
+                image_offset = media['image']
+            elif mods:
+                counts = {'Subject': 0, 'Audio': 0}
+                for path in mods:
+                    role = _subject_mod_role(path); counts[role] += 1
+                    rows.append((f'<{role} {counts[role]}>', [], _read_subject_description(path)))
+            if mode == 2:
+                # Existing manual subject-to-picture bindings take precedence. For
+                # unbound images use their native Picture marker, not a guessed subject.
+                definitions = "\n".join(re.findall(r"(?im)^\[SUBJECTS\][ \t]*\n([\s\S]*?)(?=^\[[^\n]+\][ \t]*$|\Z)", prompt))
+                for i, path in enumerate(self.ref_images.paths(), image_offset + 1):
+                    marker = f'<Picture {i}>'
+                    label = marker
+                    for match in re.finditer(r'(?im)^[ \t]*(<Subject \d+>)[ \t]*(?::|is\b)([^\n]*)', definitions):
+                        if marker in match.group(2) and len(re.findall(r'<Picture \d+>', match.group(2))) == 1:
+                            label = match.group(1); break
+                    rows.append((label, [marker] if label != marker else [], _read_subject_description(path)))
+            updated = _merge_subject_descriptions(prompt, rows)
+            if updated != prompt:
+                cursor = self.prompt.textCursor(); cursor.beginEditBlock()
+                cursor.select(QTextCursor.SelectionType.Document); cursor.insertText(updated); cursor.endEditBlock()
+        except Exception as exc:
+            QMessageBox.warning(self, "Insert subject descriptions", str(exc))
 
     def _load_refpacks(self):
         from helpers.refpacks import LIBRARY, expand, header
