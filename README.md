@@ -53,6 +53,16 @@ Main Features :
 
 ---
 
+- 11/28/26
+  - Plato's Keys added
+    - this allows you to use a smaller qwen 3.5 2B text encoder instead of the original 32B text encoder and reduce vram use for text encoding below 6 gig of vram (+ much faster). But it comes with a price : prompt following is not as good.
+    
+  - Refpacks added
+    - integrated in generation tab and can also be used in the music videoclip creator
+    - can save subject description for automated re-use
+
+  - Bugfixes for sla attention and sage attention to have better memory management when creating longer high resolution clips (for example 243 frames at 1088p no longer crashes)
+
 - 11/21/2026
 
   - Important update – Major performance improvements
