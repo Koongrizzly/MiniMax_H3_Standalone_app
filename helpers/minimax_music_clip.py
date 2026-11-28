@@ -2513,7 +2513,7 @@ def _apply_generation_cast_direction(project, shot, prompt, mode, paths):
                 name = re.sub(r"[<>\[\]\r\n]", " ", str(info.get("name") or p.stem)).strip()
                 subjects.append(f"<Subject {len(subjects)+1}> ({name})")
     # Remove only our generated lines so rebuilding/queueing is idempotent.
-    prompt = re.sub(r"(?m)^Cast direction \(automatic\):[^\n]*\n?", "", prompt)
+    prompt = re.sub(r"(?im)^Cast direction(?: \(automatic\))?[ \t]*:[^\n]*\n?", "", prompt)
     header = re.search(r"(?im)^\[SCENE DESCRIPTION\][ \t]*$", prompt)
     if not header:
         return prompt
@@ -2531,7 +2531,7 @@ def _apply_generation_cast_direction(project, shot, prompt, mode, paths):
             lines.append(f"Give {focus} the main camera emphasis while the remaining cast continues the scene nearby; do not remove them from the setting. Respect the requested framing and camera movement.")
     lines.extend(extras)
     if lines:
-        prompt = prompt[:header.end()] + "\n" + "\n".join("Cast direction (automatic): " + line for line in lines) + prompt[header.end():]
+        prompt = prompt[:header.end()] + "\nCast direction: " + " ".join(lines) + prompt[header.end():]
     return prompt
 
 
@@ -2548,7 +2548,6 @@ def _music_reference_payload(project: MusicProject, prompt: str, selected, shot=
     prompt = re.sub(pattern, "", prompt).strip()
     if shot is not None:
         prompt = _apply_generation_cast_direction(project, shot, prompt, mode, paths)
-        prompt = prompt.replace("Cast direction (automatic): ", "")
     prompt = re.sub(r"(?im)^\[SUBJECT DESCRIPTIONS\][ \t]*\n[\s\S]*?(?=^\[[^\n]+\][ \t]*$|\Z)", "", prompt)
     # Music Creator's Audio 1 always means the locked song, even if packs/voice mods precede it.
     prompt = re.sub(r"(?i)<?\bAudio\s+1\b>?", f"<Audio {audio_offset + 1}>", prompt)
