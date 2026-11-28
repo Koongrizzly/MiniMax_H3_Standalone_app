@@ -730,6 +730,8 @@ class MusicProject:
     job_seed: int = -1
     random_seed_per_clip: bool = False
     subject_descriptions: Dict[str, str] = field(default_factory=dict)
+    generation_reference_disabled: Dict[str, List[str]] = field(default_factory=dict)
+    generation_reference_removed: Dict[str, List[str]] = field(default_factory=dict)
     use_generation_refpacks: bool = False
     use_generation_refmods: bool = False
     steps: int = 15
@@ -2436,6 +2438,19 @@ def _generation_reference_mode(project: MusicProject) -> str:
     return ""
 
 
+def _generation_asset_paths(project, mode, paths):
+    # Expand bundles before applying project-local selection so individual members
+    # can be disabled or removed without changing the original bundle.
+    if mode == "refpacks" and paths:
+        try:
+            from helpers.refpacks import expand
+        except ModuleNotFoundError:
+            from refpacks import expand
+        paths = [str(p) for p in expand(paths)]
+    excluded = set(project.generation_reference_disabled.get(mode, [])) | set(project.generation_reference_removed.get(mode, []))
+    return [str(p) for p in paths if _subject_key(p) not in excluded]
+
+
 def _selected_generation_assets(project: MusicProject):
     mode = _generation_reference_mode(project)
     cfg = _effective_generation_settings(project)
@@ -2444,6 +2459,9 @@ def _selected_generation_assets(project: MusicProject):
     paths = [str(p) for p in (cfg.get(mode) or []) if str(p).strip()]
     if not paths:
         raise ValueError(f"Create/select {'RefPacks' if mode == 'refpacks' else 'RefMods'} in the main GrizzlyMax Generation tab first.")
+    paths = _generation_asset_paths(project, mode, paths)
+    if not paths:
+        raise ValueError("No enabled references in Music Clip Creator. Restore or enable references, or turn off the reference mode.")
     for path in paths:
         if not Path(path).is_file():
             raise ValueError(f"Selected reference is missing: {path}")
@@ -3210,9 +3228,12 @@ class MiniMaxMusicClipWidget(QWidget):
         self.btn_remove_ref = QPushButton("Remove selected", self.page_refs)
         self.btn_select_all_refs = QPushButton("Select all", self.page_refs)
         self.btn_clear_refs = QPushButton("Clear list", self.page_refs)
+        self.btn_restore_generation_refs = QPushButton("Restore from Generation", self.page_refs)
+        self.btn_restore_generation_refs.setToolTip("Restore removed and disabled packs/mods from the Generation tab for this project.")
+        self.btn_restore_generation_refs.clicked.connect(self._restore_generation_references)
         self.btn_select_all_refs.setToolTip("Select every reference row so role changes can be applied to the whole selection at once.")
         self.btn_clear_refs.setToolTip("Remove every reference image from the current project reference list.")
-        row.addWidget(self.btn_add_ref); row.addWidget(self.btn_add_ref_folder); row.addWidget(self.btn_remove_ref); row.addWidget(self.btn_select_all_refs); row.addWidget(self.btn_clear_refs); row.addStretch(1)
+        row.addWidget(self.btn_add_ref); row.addWidget(self.btn_add_ref_folder); row.addWidget(self.btn_remove_ref); row.addWidget(self.btn_select_all_refs); row.addWidget(self.btn_clear_refs); row.addWidget(self.btn_restore_generation_refs); row.addStretch(1)
         outer.addLayout(row)
         self.btn_add_ref.clicked.connect(self._add_reference)
         self.btn_add_ref_folder.clicked.connect(self._add_reference_folder)
@@ -3222,6 +3243,7 @@ class MiniMaxMusicClipWidget(QWidget):
         self.check_use_refpacks.toggled.connect(lambda checked: self._generation_reference_mode_changed("refpacks", checked))
         self.check_use_refmods.toggled.connect(lambda checked: self._generation_reference_mode_changed("refmods", checked))
         self._displayed_reference_mode = ""
+        self.refs_table.itemChanged.connect(self._generation_reference_use_changed)
         self._displayed_reference_signature = None
         self._update_generation_reference_controls()
         self._reference_refresh_timer = QTimer(self)
@@ -3251,10 +3273,11 @@ class MiniMaxMusicClipWidget(QWidget):
         self.generation_reference_hint.setText(f"Create/select {name} in the main GrizzlyMax 'Generation' tab to use {name}(s).")
         self.generation_reference_hint.setVisible(active)
         for widget in (self.btn_add_ref, self.btn_add_ref_folder,
-                       self.btn_remove_ref, self.btn_select_all_refs, self.btn_clear_refs,
                        self.check_randomize_ref_characters, self.check_single_character_ref,
                        self.check_unlimited_random_refs):
             widget.setEnabled(not active)
+        self.btn_restore_generation_refs.setVisible(active)
+        self.btn_clear_refs.setToolTip("Clear this project's reference selection; original files and Generation tab are unchanged.")
 
 
     def _build_analysis_tab(self) -> None:
@@ -3873,8 +3896,43 @@ class MiniMaxMusicClipWidget(QWidget):
             return
         self._append_reference_paths(paths)
 
+    def _generation_reference_use_changed(self, item):
+        mode = getattr(self, "_displayed_reference_mode", "")
+        if not mode or item.column() != 0:
+            return
+        path = self.refs_table.item(item.row(), 5)
+        if path is None:
+            return
+        keys = set(self.project.generation_reference_disabled.get(mode, []))
+        key = _subject_key(path.text())
+        if item.checkState() == Qt.Checked:
+            keys.discard(key)
+        else:
+            keys.add(key)
+        self.project.generation_reference_disabled[mode] = sorted(keys)
+        self.status.setText("Reference selection changed. Rebuild H3 Ref2VA prompts before generating.")
+
+    def _restore_generation_references(self):
+        mode = _generation_reference_mode(self.project)
+        if not mode:
+            return
+        self._capture_reference_descriptions()
+        self.project.generation_reference_disabled.pop(mode, None)
+        self.project.generation_reference_removed.pop(mode, None)
+        self._populate_refs()
+        self.status.setText("References restored. Rebuild H3 Ref2VA prompts before generating.")
+
     def _remove_reference(self) -> None:
         rows = sorted({i.row() for i in self.refs_table.selectedIndexes()}, reverse=True)
+        mode = getattr(self, "_displayed_reference_mode", "")
+        if mode:
+            self._capture_reference_descriptions()
+            keys = set(self.project.generation_reference_removed.get(mode, []))
+            keys.update(_subject_key(self.refs_table.item(row, 5).text()) for row in rows if self.refs_table.item(row, 5))
+            self.project.generation_reference_removed[mode] = sorted(keys)
+            self._populate_refs()
+            self.status.setText("References removed from this project. Rebuild H3 Ref2VA prompts before generating.")
+            return
         for row in rows: self.refs_table.removeRow(row)
         self.project.references = self._refs_from_table()
 
@@ -3888,11 +3946,20 @@ class MiniMaxMusicClipWidget(QWidget):
         answer = QMessageBox.question(
             self,
             "Clear reference list",
-            "Remove all reference images from this project?",
+            "Remove all references from this project? Original files and Generation tab selections are kept.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if answer != QMessageBox.Yes:
+            return
+        mode = getattr(self, "_displayed_reference_mode", "")
+        if mode:
+            self._capture_reference_descriptions()
+            keys = set(self.project.generation_reference_removed.get(mode, []))
+            keys.update(_subject_key(self.refs_table.item(row, 5).text()) for row in range(self.refs_table.rowCount()) if self.refs_table.item(row, 5))
+            self.project.generation_reference_removed[mode] = sorted(keys)
+            self._populate_refs()
+            self.status.setText("Reference list cleared for this project. Restore from Generation to reuse the packs/mods.")
             return
         self.refs_table.setRowCount(0)
         self.project.references = []
@@ -3960,9 +4027,12 @@ class MiniMaxMusicClipWidget(QWidget):
             paths = list(cfg.get(mode) or [])
             self._displayed_reference_signature = (mode, tuple(paths))
             try:
+                removed = set(self.project.generation_reference_removed.get(mode, []))
+                disabled = set(self.project.generation_reference_disabled.get(mode, []))
                 visible_refs = [ReferenceAsset(name=Path(path).stem, kind=role, path=path,
+                    enabled=_subject_key(path) not in disabled,
                     description=self.project.subject_descriptions.get(_subject_key(path), _read_subject_description(path)))
-                    for path, role in _generation_subject_rows(self.project, mode, paths)]
+                    for path, role in _generation_subject_rows(self.project, mode, paths) if _subject_key(path) not in removed]
             except (OSError, ValueError, KeyError) as exc:
                 visible_refs = []
                 self.generation_reference_hint.setText(f"Could not read selected references: {exc}")
@@ -3984,7 +4054,7 @@ class MiniMaxMusicClipWidget(QWidget):
             role_combo.setCurrentText(ref.kind if mode else _normalise_reference_kind(ref.kind))
             role_combo.setEnabled(not mode)
             if mode:
-                use.setFlags(use.flags() & ~Qt.ItemIsUserCheckable & ~Qt.ItemIsEditable)
+                use.setFlags((use.flags() | Qt.ItemIsUserCheckable) & ~Qt.ItemIsEditable)
             role_combo.setToolTip(
                 "Character = reusable person/identity. Background / Location = recurring environment. Object / Prop = reusable item. "
                 "Style / Mood = visual treatment. Picture / Composition anchor = use the image itself as framing/keyframe/shot-planning guidance. "
