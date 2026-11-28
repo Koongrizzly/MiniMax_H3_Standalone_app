@@ -1696,7 +1696,7 @@ def build_default_prompt(project: MusicProject, shot: MusicShot) -> str:
     prompt = build_h3_reference_prompt(project, shot, _selected_refs_for_shot(project, shot))
     if _generation_reference_mode(project):
         try:
-            mode, paths, _ = _selected_generation_assets(project)
+            mode, paths, _ = _selected_generation_assets(project, shot)
             prompt = _apply_generation_cast_direction(project, shot, prompt, mode, paths)
             prompt = _insert_generation_descriptions(project, mode, paths, prompt)
         except (ValueError, OSError, KeyError):
@@ -2561,7 +2561,43 @@ def _generation_asset_paths(project, mode, paths):
     return [str(p) for p in paths if _subject_key(p) not in excluded]
 
 
-def _selected_generation_assets(project: MusicProject):
+def _randomized_generation_paths(project, shot, mode, paths):
+    """Resolve a repeatable shuffled turn-taking deck per role, before slot numbering."""
+    if not getattr(project, "randomize_reference_characters", False):
+        return paths
+    seed = int(getattr(project, "reference_random_seed", -1))
+    if seed < 0:
+        seed = random.SystemRandom().randint(0, 2_147_483_647)
+        project.reference_random_seed = seed
+    index = max(1, int(getattr(shot, "index", 1)))
+    single = bool(getattr(project, "single_character_reference_per_clip", False))
+    groups = {}
+    for path, role in _generation_subject_rows(project, mode, paths):
+        groups.setdefault(role, []).append(path)
+    chosen = set()
+    for role, pool in groups.items():
+        # Without the per-role cap, keep supporting locations, props, outfits and audio.
+        if role != "Character" and not single:
+            chosen.update(_subject_key(p) for p in pool)
+            continue
+        deck, round_no, picked = [], 0, []
+        for number in range(1, index + 1):
+            count = 1 if single or len(pool) == 1 else random.Random(f"{seed}:{mode}:{role}:count:{number}").randint(1, 2)
+            picked = []
+            while len(picked) < count:
+                if not deck:
+                    deck = list(pool)
+                    random.Random(f"{seed}:{mode}:{role}:round:{round_no}").shuffle(deck)
+                    round_no += 1
+                # At a round boundary do not select the same asset twice in one shot.
+                position = next(i for i, path in enumerate(deck) if path not in picked)
+                picked.append(deck.pop(position))
+        chosen.update(_subject_key(p) for p in picked)
+    # Preserve the pool's submission order. The compiler rebuilds local Subject/Picture/Audio IDs.
+    return [p for p in paths if _subject_key(p) in chosen]
+
+
+def _selected_generation_assets(project: MusicProject, shot=None):
     mode = _generation_reference_mode(project)
     cfg = _effective_generation_settings(project)
     if not mode:
@@ -2575,6 +2611,7 @@ def _selected_generation_assets(project: MusicProject):
     for path in paths:
         if not Path(path).is_file():
             raise ValueError(f"Selected reference is missing: {path}")
+    paths = _randomized_generation_paths(project, shot, mode, paths)
     if mode == "refpacks":
         try:
             from helpers.refpacks import plan
@@ -2610,7 +2647,7 @@ def _selected_generation_assets(project: MusicProject):
 
 
 def _apply_generation_cast_direction(project, shot, prompt, mode, paths):
-    """Bind the whole cast to scene action; vary focus, not loaded references."""
+    """Bind this shot's selected cast to scene action using job-local subject IDs."""
     subjects, extras = [], []
     if mode == "refpacks":
         try:
@@ -2651,7 +2688,11 @@ def _apply_generation_cast_direction(project, shot, prompt, mode, paths):
     if subjects and not re.search(r"(?i)<?\bSubject\s+\d+\b>?", scene):
         cast = ", ".join(subjects)
         action = "perform the requested dance action together" if _shot_needs_dance_action(project, shot) else "take part in the requested scene action in their appropriate roles"
-        lines.append(f"{cast} are all present in the same scene and {action}. Preserve each distinct identity and appearance; integrate them into the described setting instead of reproducing character reference backgrounds.")
+        if len(subjects) == 1:
+            action = "performs the requested dance action" if _shot_needs_dance_action(project, shot) else "takes part in the requested scene action"
+            lines.append(f"{cast} is the featured character and {action}. Preserve this character's distinct identity and appearance; integrate the character into the described setting instead of reproducing character reference backgrounds.")
+        else:
+            lines.append(f"{cast} are all present in the same scene and {action}. Preserve each distinct identity and appearance; integrate them into the described setting instead of reproducing character reference backgrounds.")
         camera = re.search(r"(?im)^Camera choreography:\s*(.*)$", scene)
         if len(subjects)>1 and not (camera and re.search(r"(?i)\b(wide|establishing|aerial|overhead|group shot)\b", camera.group(1))):
             seed = f"{getattr(project, 'project_id', '')}:{getattr(shot, 'seed', -1)}:{shot.index}"
@@ -2664,7 +2705,7 @@ def _apply_generation_cast_direction(project, shot, prompt, mode, paths):
 
 
 def _music_reference_payload(project: MusicProject, prompt: str, selected, shot=None):
-    mode, paths, audio_offset = _selected_generation_assets(project)
+    mode, paths, audio_offset = _selected_generation_assets(project, shot)
     if not mode:
         return prompt, [arg for ref in selected for arg in ("--ref-image", ref.path)]
     # Old image-mode Director prompts must not silently address different people.
@@ -3285,13 +3326,16 @@ class MiniMaxMusicClipWidget(QWidget):
         lay.addWidget(self.check_help_avoid_duplicates)
         self.check_randomize_ref_characters = QCheckBox("Randomize references per clip", body)
         self.check_randomize_ref_characters.setToolTip(
-            "Randomize reference selection per shot. Character references keep the existing one-or-two random behavior. "
+            "Randomize reference selection per shot, including RefPacks and RefMods. Packs/mods cycle through a shuffled "
+            "character deck so everyone gets a turn before the next round. Image references keep their existing behavior. "
             "When 'Use only 1 ref per clip' is also enabled, each non-character role/type (such as Background / Location or Style / Mood) "
             "also rotates through its available images instead of always choosing the first one."
         )
         self.check_single_character_ref = QCheckBox("Use only 1 ref per clip", body)
         self.check_single_character_ref.setToolTip(
             "Used with Randomize references per clip: limit each clip to one reference per role/type. "
+            "For RefPacks this means one character pack plus at most one pack per supporting role; "
+            "for RefMods, one visual mod plus at most one audio mod. A pack can contain several views of one character. "
             "With Randomize disabled, all enabled cast/prop/style refs are used (up to 9 images total), "
             "and multiple backgrounds rotate between clips."
         )
@@ -3302,7 +3346,8 @@ class MiniMaxMusicClipWidget(QWidget):
         self.check_unlimited_random_refs = QCheckBox("Unlimited random refs", body)
         self.check_unlimited_random_refs.setToolTip(
             "Only available while random reference characters are enabled. Removes the 9-image project-pool limit, "
-            "allows loading a whole folder, and cycles through the complete Character pool without repeating an image until all have been used."
+            "allows loading a whole folder, and cycles through the complete Character pool without repeating an image until all have been used. "
+            "RefPacks/RefMods always cycle the enabled pool when randomized; native per-shot media limits still apply."
         )
         self.check_unlimited_random_refs.setVisible(False)
         lay.addWidget(self.check_unlimited_random_refs)
@@ -3382,10 +3427,11 @@ class MiniMaxMusicClipWidget(QWidget):
         name = "refpack" if packs else "refmod"
         self.generation_reference_hint.setText(f"Create/select {name} in the main GrizzlyMax 'Generation' tab to use {name}(s).")
         self.generation_reference_hint.setVisible(active)
-        for widget in (self.btn_add_ref, self.btn_add_ref_folder,
-                       self.check_randomize_ref_characters, self.check_single_character_ref,
-                       self.check_unlimited_random_refs):
+        for widget in (self.btn_add_ref, self.btn_add_ref_folder):
             widget.setEnabled(not active)
+        for widget in (self.check_randomize_ref_characters, self.check_single_character_ref,
+                       self.check_unlimited_random_refs):
+            widget.setEnabled(True)
         self.btn_restore_generation_refs.setVisible(active)
         self.btn_clear_refs.setToolTip("Clear this project's reference selection; original files and Generation tab are unchanged.")
 

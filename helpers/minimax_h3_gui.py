@@ -600,8 +600,8 @@ EXPERIMENTAL_DREAMVERSE_SWITCH = False
 DEFAULT_RESOLUTION = "832 × 448"
 NORMAL_FRAME_MAX = 719   # last H3 native-grid value below 30 seconds (29.958 s at 24 FPS)
 EXPERIMENTAL_FRAME_MAX = 2385  # last H3 native-grid value at/below 100 seconds (99.375 s at 24 FPS)
-FRAME_PRESETS = list(range(90, NORMAL_FRAME_MAX + 1, 17))
-EXPERIMENTAL_FRAME_PRESETS = list(range(90, EXPERIMENTAL_FRAME_MAX + 1, 17))
+FRAME_PRESETS = list(range(22, NORMAL_FRAME_MAX + 1, 17))
+EXPERIMENTAL_FRAME_PRESETS = list(range(22, EXPERIMENTAL_FRAME_MAX + 1, 17))
 SAMPLERS = [
     "euler", "euler_cfg_pp", "euler_ancestral", "euler_ancestral_cfg_pp",
     "heun", "heunpp2", "exp_heun_2_x0", "exp_heun_2_x0_sde",
@@ -788,19 +788,24 @@ class FolderRow(QWidget):
     def path(self): return self.edit.text().strip()
 
 
-def _read_subject_description(path):
+def _read_saved_subject_description(path):
+    """Read from disk every time; None means no saved value."""
     try:
-        data = json.loads(Path(path).with_suffix(".json").read_text(encoding="utf-8"))
+        data = json.loads(Path(path).resolve().with_suffix(".json").read_text(encoding="utf-8"))
         if data.get("subject_description_asset", Path(path).name) != Path(path).name:
-            return ""
-        value = data.get("subject_description", "")
-        return value if isinstance(value, str) else ""
+            return None
+        value = data.get("subject_description")
+        return value if isinstance(value, str) else None
     except (OSError, ValueError, AttributeError):
-        return ""
+        return None
+
+
+def _read_subject_description(path):
+    return _read_saved_subject_description(path) or ""
 
 
 def _save_subject_description(path, description):
-    sidecar = Path(path).with_suffix(".json")
+    sidecar = Path(path).resolve().with_suffix(".json")
     data = json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.exists() else {}
     if not isinstance(data, dict):
         raise ValueError("Existing JSON is not an object; cannot safely update it.")
@@ -827,31 +832,32 @@ def _subject_mod_role(path):
 
 
 def _merge_subject_descriptions(prompt, rows):
-    # Replace only matching definition lines, never scene/action text.
-    # Rows contain (label, reference markers, saved description).
-    if not rows:
-        return prompt
+    # Work only inside definition sections; Qt supplies plain text, but imported
+    # prompts can contain CRLF, wrapped definitions and both heading spellings.
     result = prompt
     missing = []
+    section = r'(?im)(^\[(?:SUBJECTS|SUBJECT DESCRIPTIONS)\][ \t]*\r?\n)([\s\S]*?)(?=^\[[^\r\n]+\][ \t]*\r?$|\Z)'
     for label, markers, description in rows:
-        description = re.sub(r'\s+', ' ', description).strip()
-        if not description:
+        if description is None:
             continue
-        binding = (' Shown in ' + ', '.join(markers) + '.') if markers else ''
-        line = f'{label}: {description}{binding}'
+        description = re.sub(r'\s+', ' ', description).strip()
+        binding = ('Shown in ' + ', '.join(markers) + '.') if markers else ''
+        line = f'{label}: ' + ' '.join(x for x in (description, binding) if x)
         found = False
         def update_section(match):
             nonlocal found
-            body = match.group(2)
-            pattern = r'(?im)^[ \t]*' + re.escape(label) + r'[ \t]*(?::|is\b)[^\n]*'
-            body, count = re.subn(pattern, lambda _: line, body)
+            # Replace a complete definition, including nonblank continuation lines.
+            pattern = (r'(?im)^[ \t]*' + re.escape(label) +
+                       r'[ \t]*(?::|is\b)[^\r\n]*'
+                       r'(?:\r?\n(?![ \t]*(?:<[^>]+>|\[|$))[^\r\n]+)*')
+            body, count = re.subn(pattern, lambda _: line, match.group(2))
             found = found or bool(count)
             return match.group(1) + body
-        result = re.sub(r'(?im)(^\[(?:SUBJECTS|SUBJECT DESCRIPTIONS)\][ \t]*\n)([\s\S]*?)(?=^\[[^\n]+\][ \t]*$|\Z)', update_section, result)
-        if not found:
+        result = re.sub(section, update_section, result)
+        if not found and description:
             missing.append(line)
     if missing:
-        heading = re.search(r'(?im)^\[SUBJECT DESCRIPTIONS\][ \t]*\n', result)
+        heading = re.search(r'(?im)^\[(?:SUBJECTS|SUBJECT DESCRIPTIONS)\][ \t]*\r?\n', result)
         if heading:
             result = result[:heading.end()] + '\n'.join(missing) + '\n' + result[heading.end():]
         else:
@@ -916,14 +922,17 @@ class RefList(QWidget):
             dlg.setWindowTitle("Subject description")
             dlg.resize(620, 260)
             layout = QVBoxLayout(dlg)
-            name = QLabel(Path(path).name); name.setWordWrap(True); layout.addWidget(name)
+            name = QLabel(str(Path(path).resolve().with_suffix(".json"))); name.setWordWrap(True); name.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse); layout.addWidget(name)
             edit = QPlainTextEdit(_read_subject_description(path))
             edit.setPlaceholderText("Describe identity, appearance, clothing or distinguishing features.")
             layout.addWidget(edit)
             buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
             def save():
                 try:
-                    _save_subject_description(path, edit.toPlainText().strip())
+                    value = edit.toPlainText().strip()
+                    _save_subject_description(path, value)
+                    if _read_saved_subject_description(path) != value:
+                        raise IOError("Saved description did not match the JSON read back from disk.")
                 except Exception as exc:
                     QMessageBox.warning(dlg, "Cannot save description", str(exc)); return
                 dlg.accept()
@@ -1718,7 +1727,7 @@ class MainWindow(QMainWindow):
         self.resolved = QLabel()
         self.frames = QComboBox()
         for x in FRAME_PRESETS:
-            self.frames.addItem(f"{x} frames — {x / 24.0:.2f} s", x)
+            self.frames.addItem(f"{x} frames — {x / 24.0:.2f} s" + (" — experimental" if x < 90 else ""), x)
         self._set_frame_count(124)
         self.experimental_long_duration = QCheckBox("Experimental long duration")
         self.experimental_long_duration.setChecked(False)
@@ -2189,7 +2198,7 @@ class MainWindow(QMainWindow):
         self.frames.blockSignals(True)
         self.frames.clear()
         for x in presets:
-            self.frames.addItem(f"{x} frames — {x / 24.0:.2f} s", x)
+            self.frames.addItem(f"{x} frames — {x / 24.0:.2f} s" + (" — experimental" if x < 90 else ""), x)
         if not enabled and current > NORMAL_FRAME_MAX:
             current = NORMAL_FRAME_MAX
         nearest = min(presets, key=lambda n: (abs(n - current), n))
@@ -2199,13 +2208,13 @@ class MainWindow(QMainWindow):
         self.frames.blockSignals(False)
         if enabled:
             self.frames.setToolTip(
-                "MiniMax H3 long-duration research mode. Values follow the model's native 17k+5 frame grid at 24 FPS, "
+                "MiniMax H3 long-duration research mode. Values below 90 frames are experimental. Values follow the model's native 17k+5 frame grid at 24 FPS, "
                 "through 2385 frames = 99.375 seconds. Values above 30 seconds require this experimental mode. "
                 "The maximum frame count that will actually run depends on the available system RAM and GPU VRAM."
             )
         else:
             self.frames.setToolTip(
-                "Fixed MiniMax H3 frame count at 24 FPS. Normal mode stops at 719 frames = 29.96 seconds. "
+                "Fixed MiniMax H3 frame count at 24 FPS. Values below 90 frames are experimental. Normal mode stops at 719 frames = 29.96 seconds. "
                 "Enable Experimental long duration for values above 30 seconds, up to 2385 frames = 99.38 seconds. "
                 "The maximum frame count that will actually run depends on the available system RAM and GPU VRAM. Default: 124 frames."
             )
@@ -3694,7 +3703,7 @@ class MainWindow(QMainWindow):
             assemble_timeline_callback=self._assemble_timeline_project,
             preview_result_callback=self._preview_timeline_result,
             open_output_callback=self._open_timeline_output_folder,
-            frame_values=EXPERIMENTAL_FRAME_PRESETS,
+            frame_values=[n for n in EXPERIMENTAL_FRAME_PRESETS if n >= 90],
         )
         self.timeline_widget.load_beatsync_callback = self._load_timeline_clip_in_beatsync
         self.timeline_tab_index = self.tabs.addTab(self.timeline_widget, "Timeline")
@@ -6273,7 +6282,7 @@ class MainWindow(QMainWindow):
         )
         self.resolved.setToolTip("Exact width × height that will be sent to the backend for the selected aspect ratio.")
         self.frames.setToolTip(
-            "Fixed MiniMax H3 frame count at 24 FPS. Normal mode stops at 719 frames = 29.96 seconds. "
+            "Fixed MiniMax H3 frame count at 24 FPS. Values below 90 frames are experimental. Normal mode stops at 719 frames = 29.96 seconds. "
             "Enable Experimental long duration for values above 30 seconds, up to 2385 frames = 99.38 seconds. "
             "The maximum frame count that will actually run depends on the available system RAM and GPU VRAM. Default: 124 frames."
         )
@@ -8047,13 +8056,13 @@ exit /b %RC%
                         kind = e['kind']; media[kind] += 1
                         markers.append(f"<{dict(image='Picture', video='Video', audio='Audio')[kind]} {media[kind]}>")
                     label = f'<Subject {counts[role]}>' if role == 'Subject' else ', '.join(markers)
-                    rows.append((label, markers if role == 'Subject' else [], _read_subject_description(path)))
+                    rows.append((label, markers if role == 'Subject' else [], _read_saved_subject_description(path)))
                 image_offset = media['image']
             elif mods:
                 counts = {'Subject': 0, 'Audio': 0}
                 for path in mods:
                     role = _subject_mod_role(path); counts[role] += 1
-                    rows.append((f'<{role} {counts[role]}>', [], _read_subject_description(path)))
+                    rows.append((f'<{role} {counts[role]}>', [], _read_saved_subject_description(path)))
             if mode == 2:
                 # Existing manual subject-to-picture bindings take precedence. For
                 # unbound images use their native Picture marker, not a guessed subject.
@@ -8064,11 +8073,33 @@ exit /b %RC%
                     for match in re.finditer(r'(?im)^[ \t]*(<Subject \d+>)[ \t]*(?::|is\b)([^\n]*)', definitions):
                         if marker in match.group(2) and len(re.findall(r'<Picture \d+>', match.group(2))) == 1:
                             label = match.group(1); break
-                    rows.append((label, [marker] if label != marker else [], _read_subject_description(path)))
+                    rows.append((label, [marker] if label != marker else [], _read_saved_subject_description(path)))
+            # Report the exact assets and sidecars used, including missing/invalid data.
+            diagnostic_paths = ([str(p) for p in expand(packs)] if packs else list(mods))
+            if mode == 2:
+                diagnostic_paths += list(self.ref_images.paths())
+            diagnostics = []
+            for (label, _, description), path in zip(rows, diagnostic_paths):
+                sidecar = Path(path).resolve().with_suffix(".json")
+                diagnostics.append(f"{label} | {sidecar} | {description!r}")
+            saved = sum(description is not None for _, _, description in rows)
             updated = _merge_subject_descriptions(prompt, rows)
             if updated != prompt:
                 cursor = self.prompt.textCursor(); cursor.beginEditBlock()
                 cursor.select(QTextCursor.SelectionType.Document); cursor.insertText(updated); cursor.endEditBlock()
+            actual = self.prompt.toPlainText()
+            self.append_log("[REFERENCES] Subject description disk diagnostics:\n" + "\n".join(diagnostics) + "\n")
+            self.append_log(f"[REFERENCES] Read {saved} saved subject description(s) from disk; prompt {'updated' if actual != prompt else 'unchanged'}; editor matches compiled text: {actual == updated}.\n")
+            report = QDialog(self)
+            report.setWindowTitle("Subject description refresh report")
+            report.resize(800, 420)
+            layout = QVBoxLayout(report)
+            layout.addWidget(QLabel(f"Loaded {saved} saved description(s). Prompt {'updated' if actual != prompt else 'unchanged'}."))
+            details = QPlainTextEdit("\n\n".join(diagnostics) + f"\n\nEditor matches updated prompt: {actual == updated}")
+            details.setReadOnly(True); layout.addWidget(details)
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+            buttons.rejected.connect(report.reject); layout.addWidget(buttons)
+            report.exec()
         except Exception as exc:
             QMessageBox.warning(self, "Insert subject descriptions", str(exc))
 
