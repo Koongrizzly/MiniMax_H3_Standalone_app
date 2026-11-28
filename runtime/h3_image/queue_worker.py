@@ -7,6 +7,9 @@ from .engine import ROOT, H3Error, Server, ensure_backend, generate
 def shared_encoder(override=''):
     from runtime.validate_models import _resolve_override_or_scan
     from runtime.paths import TEXT_ENCODER_DIR, EXPECTED_TE
+    from runtime.platos_key.config import donor_size
+    if donor_size(override):
+        override = ""  # H3 Image has not been calibrated/validated for this donor.
     path, error = _resolve_override_or_scan(override or None, TEXT_ENCODER_DIR, EXPECTED_TE, 'text encoder', 'text_encoder')
     if error or not path:
         raise H3Error(str(error or 'Install the MiniMax H3 text encoder first.'))
