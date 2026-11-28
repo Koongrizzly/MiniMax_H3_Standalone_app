@@ -51,6 +51,7 @@ GGUF_PORT: int = 0
 GGUF_MODEL: str = ""
 GGUF_RUNNER: str = ""
 GGUF_CTX: int = 16384
+GGUF_LEASE = None
 
 
 def _load_llm_preferences() -> dict:
@@ -299,6 +300,7 @@ def _gguf_health(timeout: float = 2.0) -> tuple[bool, dict]:
 
 def _stop_gguf_server() -> None:
     global GGUF_PROCESS, GGUF_PORT, GGUF_MODEL, GGUF_RUNNER
+    global GGUF_LEASE
     with GGUF_LOCK:
         proc = GGUF_PROCESS
         GGUF_PROCESS = None
@@ -314,6 +316,9 @@ def _stop_gguf_server() -> None:
                 proc.kill()
             except Exception:
                 pass
+    if GGUF_LEASE is not None:
+        GGUF_LEASE.close()
+        GGUF_LEASE = None
 
 
 def _browse_local_folder(initial: str = "") -> str:
@@ -368,6 +373,7 @@ def _scan_gguf_folder(folder: str) -> list[dict]:
 
 def _start_gguf_server(runner: str, model: str, ctx: int = 16384, timeout: int = 240) -> dict:
     global GGUF_PROCESS, GGUF_PORT, GGUF_MODEL, GGUF_RUNNER, GGUF_CTX
+    global GGUF_LEASE
     runner = os.path.abspath(str(runner or "").strip().strip('"'))
     model = os.path.abspath(str(model or "").strip().strip('"'))
     if not os.path.isfile(runner):
@@ -379,7 +385,16 @@ def _start_gguf_server(runner: str, model: str, ctx: int = 16384, timeout: int =
     port = _pick_free_port()
     args = [runner, "-m", model, "--host", "127.0.0.1", "--port", str(port), "-c", str(ctx), "--reasoning-budget", "0"]
     flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-    proc = subprocess.Popen(args, cwd=os.path.dirname(runner) or None, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, creationflags=flags)
+    sys.path.insert(0, str(APP_ROOT.parent))
+    from runtime.llama_lease import LlamaLease
+    from runtime.llama_mtp import start_server
+    GGUF_LEASE = LlamaLease()
+    try:
+        proc = start_server(args, model, subprocess.DEVNULL, max(15, min(300, int(timeout or 240))))
+    except (OSError, RuntimeError, TimeoutError):
+        GGUF_LEASE.close()
+        GGUF_LEASE = None
+        raise
     with GGUF_LOCK:
         GGUF_PROCESS = proc
         GGUF_PORT = port
