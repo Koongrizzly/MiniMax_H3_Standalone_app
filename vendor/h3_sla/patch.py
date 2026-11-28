@@ -303,6 +303,8 @@ def _reset_run_state(state):
     state["failed"] = None
     state["dense_counts"].clear()
     state["ck_dense_failed"] = None
+    state["head_group_logged"] = set()
+    state["head_group_caps"] = {}
     # Catches the case the end-of-run clear (in the wrapper) can't: a
     # generation that got cancelled mid-run never reaches that clear, so
     # stabilize_motion's held tensors from the abandoned run would otherwise
@@ -469,11 +471,13 @@ def _ck_sol_attn(qb, kb, vb, topk_ratio, prefix, protected_ranges,
     if protected_blocks:
         protected_set = set(protected_blocks)
         rest = [b for b in range(NK) if b not in protected_set]
-        idx = torch.cat([
-            torch.arange(b * _CK_BLOCK, min(LK, (b + 1) * _CK_BLOCK), device=kb.device)
-            for b in (protected_blocks + rest)
-        ])
-        kb, vb = kb.index_select(1, idx), vb.index_select(1, idx)
+        order = protected_blocks + rest
+        if order != list(range(NK)):
+            idx = torch.cat([
+                torch.arange(b * _CK_BLOCK, min(LK, (b + 1) * _CK_BLOCK), device=kb.device)
+                for b in order
+            ])
+            kb, vb = kb.index_select(1, idx), vb.index_select(1, idx)
         sink_blocks = [0, len(protected_blocks)]
     else:
         sink_blocks = [0, 0]
@@ -491,6 +495,69 @@ def _ck_sol_attn(qb, kb, vb, topk_ratio, prefix, protected_ranges,
         topk_ratio=topk_ratio, tail=bool(tail_correction),
     )
     return out.to(qb.dtype) if cast else out
+
+
+def _attention_head_budget(q, output_reserved=False):
+    """Conservative CUDA workspace budget; never count shared system memory."""
+    if not q.is_cuda:
+        return q.shape[1]
+    free, _ = torch.cuda.mem_get_info(q.device)
+    # Allocator ceiling may be lower than physical free memory. Do not assume
+    # the caching allocator's reserved-but-unused bytes are reusable.
+    get_fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)
+    if get_fraction is not None:
+        ceiling = int(torch.cuda.get_device_properties(q.device).total_memory
+                      * get_fraction(q.device))
+        free = min(free, max(0, ceiling - torch.cuda.memory_allocated(q.device)))
+    per_head = q.shape[0] * q.shape[2] * q.shape[3] * max(q.element_size(), 2)
+    output = 0 if output_reserved else per_head * q.shape[1]
+    # Allow room for Q/K/V copies, protected-block gathers, casts, kernel
+    # output and auxiliary workspace. Actual kernel needs can still vary.
+    budget = max(0, free - output - 256 * 1024**2)
+    return max(1, min(q.shape[1], budget // max(1, 12 * per_head)))
+
+
+def _head_group_attention(q, k, v, run, state, kind):
+    """Independent heads, complete key/query sequence, one final BSHD buffer.
+
+    On OOM, unwind the failed attempt before retrying with fewer heads.
+    No model weights are moved while a diffusion block is executing.
+    """
+    B, H, S, D = q.shape
+    caps = state.setdefault("head_group_caps", {})
+    group = min(_attention_head_budget(q), caps.get(kind, H))
+    if group == H:
+        try:
+            return run(q, k, v)
+        except torch.OutOfMemoryError:
+            if H == 1:
+                raise
+        torch.cuda.empty_cache()
+        group = max(1, H // 2)
+        caps[kind] = group
+    output = torch.empty((B, S, H, D), dtype=q.dtype, device=q.device)
+    group = min(group, _attention_head_budget(q, output_reserved=True))
+    if kind not in state.setdefault("head_group_logged", set()):
+        print(f"[SLA] Memory-aware {kind}: {group}/{H} heads per group; full sequence={S}", flush=True)
+        state["head_group_logged"].add(kind)
+    start = 0
+    while start < H:
+        end = min(H, start + group)
+        try:
+            part = run(q[:, start:end], k[:, start:end], v[:, start:end])
+            output[:, :, start:end, :].copy_(part)
+            del part
+        except torch.OutOfMemoryError:
+            if group == 1:
+                raise
+        else:
+            start = end
+            continue
+        torch.cuda.empty_cache()
+        group = max(1, group // 2)
+        caps[kind] = group
+        log.warning("[SLA] %s workspace retry: %d heads per group", kind, group)
+    return output
 
 
 def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
@@ -544,14 +611,30 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
                                skip_reshape=skip_reshape,
                                skip_output_reshape=skip_output_reshape, **kwargs)
             try:
-                out = call(q, k, v, heads, **call_kwargs)
+                if compat:
+                    def run_dense(qh, kh, vh):
+                        opts = dict(call_kwargs, skip_output_reshape=True)
+                        return call(qh, kh, vh, qh.shape[1], **opts).transpose(1, 2)
+                    packed = _head_group_attention(q, k, v, run_dense, state, "dense")
+                    out = (packed.transpose(1, 2) if skip_output_reshape else
+                           packed.reshape(q.shape[0], q.shape[2], -1))
+                else:
+                    out = call(q, k, v, heads, **call_kwargs)
             except Exception as exc:
-                if not compat or isinstance(exc, torch.OutOfMemoryError):
+                if not compat:
                     raise
                 state["ck_dense_failed"] = str(exc)
                 log.warning("[SLA] Kitchen dense adapter failed; using original attention for this run: %s", exc)
-                call = func
-                out = call(q, k, v, heads, **call_kwargs)
+            else:
+                name = getattr(call, "__name__", type(call).__name__)
+                state["dense_backend"] = name
+                counts = state["dense_counts"]
+                counts[name] = counts.get(name, 0) + 1
+                return out
+            # Outside the exception handler, so failed kernel frames are gone.
+            torch.cuda.empty_cache()
+            call = func
+            out = call(q, k, v, heads, **call_kwargs)
             name = getattr(call, "__name__", type(call).__name__)
             state["dense_backend"] = name
             counts = state["dense_counts"]
@@ -561,7 +644,7 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
         if state["backend"] is None:
             state["backend"] = getattr(func, "__name__", repr(func))
 
-        if not eligible or to.get("_h3sla_dense", False):
+        if not eligible or to.get("_h3sla_dense", False) or state["failed"] is not None:
             return dense()
 
         try:
@@ -571,9 +654,6 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
             # transposes for the call, so this transposes back onto the original
             # memory: contiguous already, and the copy is a no-op. A BHSD kernel
             # would instead cost a real ~1.3 GB copy per tensor at 768p/15s.
-            qb, kb, vb = (t.transpose(1, 2) for t in (q, k, v))
-            if not qb.is_contiguous():
-                qb, kb, vb = qb.contiguous(), kb.contiguous(), vb.contiguous()
 
             # Audio/language protection is deliberately all-or-nothing: testing
             # found partial audio quotas unstable for negligible speed benefit.
@@ -600,16 +680,25 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
             use_ck = engine == "comfy_kitchen"
 
             if use_ck:
-                out = _ck_sol_attn(qb, kb, vb, topk_ratio, prefix,
-                                   protected_ranges, reference_ranges,
-                                   reference_sparsity, stabilize_motion,
-                                   qk_scale, tail_correction=tail_correction)
+                def run_sparse(qh, kh, vh):
+                    qb, kb, vb = (t.transpose(1, 2).contiguous() for t in (qh, kh, vh))
+                    return _ck_sol_attn(qb, kb, vb, topk_ratio, prefix,
+                                       protected_ranges, reference_ranges,
+                                       reference_sparsity, stabilize_motion,
+                                       qk_scale, tail_correction=tail_correction)
+                # Light reference quota ranks blocks globally across heads.
+                # Do not change that ranking by splitting the heads.
+                if reference_sparsity is not None and reference_sparsity < 1.0:
+                    out = run_sparse(q, k, v)
+                else:
+                    out = _head_group_attention(q, k, v, run_sparse, state, "sparse")
                 # comfy_kitchen's sol_attn hardcodes a 64-token block; these
                 # are for the same run-summary stats the Triton path below
                 # reports, not a real selection this file made.
                 blocks = (S + 64 - 1) // 64
                 topk = max(0, min(blocks - 1, max(1, round(topk_ratio * blocks))))
             else:
+                qb, kb, vb = (t.transpose(1, 2).contiguous() for t in (q, k, v))
                 if stabilize_motion:
                     lut, topk, history, *rest = get_block_map(
                         qb, kb, topk_ratio, blkq, blkk,
@@ -699,7 +788,13 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
                     "to dense for the rest of this run: %s",
                     engine, state["failed"], exc_info=True,
                 )
-            return dense()
+            if isinstance(exc, torch.OutOfMemoryError):
+                state["ck_dense_failed"] = str(exc)
+            # Do not invoke another kernel with the failed traceback alive.
+        # Explicitly release any Triton staging tensors in this frame, too.
+        qb = kb = vb = lut = tail = history = out = None
+        torch.cuda.empty_cache()
+        return dense()
 
     return override
 
