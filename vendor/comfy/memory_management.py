@@ -1,4 +1,6 @@
 import math
+import logging
+import sys
 import ctypes
 import dataclasses
 import torch
@@ -15,7 +17,10 @@ class TensorFileSlice(NamedTuple):
     size: int
 
 
+_h3_sync_mmap_copy_logged = False
+
 def read_tensor_file_slice_into(tensor, destination, stream=None, destination2=None):
+    global _h3_sync_mmap_copy_logged
 
     if isinstance(tensor, QuantizedTensor):
         if not read_tensor_file_slice_into(tensor._qdata,
@@ -53,6 +58,17 @@ def read_tensor_file_slice_into(tensor, destination, stream=None, destination2=N
 
     if info.size == 0:
         return True
+
+    if (destination is None and stream is None and sys.platform == "win32"
+            and tensor.device.type == "cpu" and destination2.device.type == "cuda"
+            and getattr(tensor.untyped_storage(), "_comfy_tensor_mmap_refs", None) is not None):
+        # Synchronous Windows VBAR transfers can fail in AIMDO's direct file
+        # reader. The mapped CPU tensor is already available; let Comfy's
+        # cast_to_gathered use its existing tensor-copy path instead.
+        if not _h3_sync_mmap_copy_logged:
+            logging.info("[VRAM-MGR] AIMDO synchronous Windows transfer: using mapped tensor copy")
+            _h3_sync_mmap_copy_logged = True
+        return False
 
     if destination is None:
         stream_ptr = getattr(stream, "cuda_stream", 0) if stream is not None else 0
