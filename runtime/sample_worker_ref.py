@@ -3,6 +3,7 @@ import argparse, gc, math, subprocess, tempfile
 from pathlib import Path
 import numpy as np
 import torch
+from runtime.platos_key.loader import load_h3_clip
 from runtime.memory_diag import log_mem, log_mem_throttled, install_sampling_block_trace, install_comfy_load_trace
 from runtime import vram_manager as _vram_manager_module
 from runtime.vram_manager import VRAMManager, VRAMManagerConfig
@@ -183,6 +184,7 @@ def main():
     for n in ('cfg','shift','audio-shift'): ap.add_argument('--'+n,type=float,required=True)
     ap.add_argument('--sampler',default='euler'); ap.add_argument('--scheduler',default='simple'); ap.add_argument('--ref-image-size',choices=['match','max'],default='match')
     ap.add_argument('--ref-image',action='append',default=[]); ap.add_argument('--refmod',action='append',default=[]); ap.add_argument('--refmod-qwen-vision',action='store_true',help='Decode visual RefMods using the existing H3 VAE and show them to Qwen3-VL'); ap.add_argument('--ref-video',action='append',default=[]); ap.add_argument('--ref-audio',action='append',default=[])
+    ap.add_argument('--refpack',action='append',default=[]); ap.add_argument('--refpack-raw',action='store_true'); ap.add_argument('--refpack-no-auto-outfit',action='store_true')
     ap.add_argument('--t2va-refmods',action='store_true',help='Experimental T2VA text-prompt entry via Ref2VA conditioning backend')
     ap.add_argument('--lock-source-audio-index', type=int, default=0, help='1-based standalone --ref-audio slot to use as the target H3 audio latent with denoise mask 0. 0 keeps normal Ref2VA audio generation.')
     ap.add_argument('--ref-audio-subject', action='append', type=int, default=[], help='Optional H3 Subject number (1-9) for each standalone --ref-audio; 0 keeps it generic.')
@@ -245,8 +247,15 @@ def main():
     print(f'Generation settings: {ns.width}x{ns.height} | requested frames={ns.frames} | steps={ns.steps} | CFG={ns.cfg:g} | shift={ns.shift:g} | audio shift={ns.audio_shift:g} | sampler={ns.sampler} | scheduler={ns.scheduler} | seed={ns.seed}', flush=True)
     latent,frame_count=_empty_av_latent(ns.width,ns.height,ns.frames)
     ref_items=[]; ref_blocks=[]
+    pack_prompt = ns.prompt
+    if ns.refpack:
+        from helpers.refpacks import plan, load_into
+        if ns.refmod or ns.ref_video or ns.t2va_refmods: raise ValueError('RefPacks cannot yet mix with RefMods or raw videos')
+        mapping, pack_prompt, _ = plan(ns.refpack, ns.prompt, not ns.refpack_no_auto_outfit, ns.refpack_raw, len(ns.ref_image), 0, len(ns.ref_audio))
+        load_into(mapping, ns.video_vae, ns.audio_vae, ref_items, ref_blocks, frame_count)
+        print('[REFPACK] Compiled prompt:\n'+pack_prompt, flush=True)
     if manager is not None: manager.set_stage('reference')
-    print('Loading video VAE and encoding Ref2VA visual references...',flush=True); vv=load_vae(Path(ns.video_vae))
+    print('Loading video VAE and encoding Ref2VA visual references...',flush=True); vv=load_vae(Path(ns.video_vae)) if (ns.ref_image or ns.ref_video or ns.refmod or not ns.refpack) else None
     for path in ns.ref_image[:9]:
         img=load_image(path); h,w=img.shape[1],img.shape[2]
         scale=min(1.0, math.sqrt((ns.width*ns.height)/(w*h))) if ns.ref_image_size=='match' else min(1.0,REF_IMAGE_SHORT_EDGE/min(w,h))
@@ -360,7 +369,7 @@ def main():
     del vv; _flush_models()
     if ns.extended_logging: log_mem('after Ref2VA visual reference encode / VAE flush', sync=True)
     if manager is not None: manager.set_stage('reference')
-    print('Loading audio VAE and encoding Ref2VA audio references...',flush=True); avae=load_vae(Path(ns.audio_vae))
+    print('Loading audio VAE and encoding Ref2VA audio references...',flush=True); avae=load_vae(Path(ns.audio_vae)) if (ns.ref_audio or ns.ref_video or not ns.refpack) else None
     with tempfile.TemporaryDirectory(prefix='h3_ref_audio_') as td:
         for path,z,ch,cw,qwen,timestamps in video_data:
             soundtrack=extract_audio(path,td); az,at=(None,0)
@@ -420,7 +429,7 @@ def main():
             torch.zeros_like(locked_source_audio),
         ))
         print(f'Locked source audio ACTIVE | target audio latent={tuple(locked_source_audio.shape)} | denoise mask=0 | video denoise mask=1', flush=True)
-    video_reference_count = len(video_data)
+    video_reference_count = len(video_data) + sum(b.get("kind")=="video" for b in ref_blocks)
     del avae,video_data; _flush_models()
     if ns.extended_logging: log_mem('after Ref2VA audio reference encode / VAE flush', sync=True)
     if manager is not None: manager.set_stage('text')
@@ -429,9 +438,9 @@ def main():
         _log_checkpoint('text encoder checkpoint', ns.text_encoder); log_mem('before text encoder load'); torch.cuda.reset_peak_memory_stats() if torch.cuda.is_available() else None
     if ns.extended_logging or (manager is not None and manager.is_stage_managed('text')):
         qwen_patch=_install_qwen_layer_trace(manager)
-    print('Loading MiniMax H3 text encoder for Ref2VA...',flush=True); clip=comfy.sd.load_clip([ns.text_encoder],clip_type=comfy.sd.CLIPType.MINIMAX)
+    print('Loading MiniMax H3 text encoder for Ref2VA...',flush=True); clip=load_h3_clip(ns.text_encoder)
     if ns.extended_logging: log_mem('after text encoder object load')
-    effective_prompt = ns.prompt
+    effective_prompt = pack_prompt
     if refmod_visual_bindings:
         # Explicitly bind each registered Qwen reference to a distinct subject.
         # This does NOT promise perfect identity separation, but ensures the

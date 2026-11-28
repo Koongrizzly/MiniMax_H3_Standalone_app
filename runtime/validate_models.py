@@ -2,6 +2,7 @@ from __future__ import annotations
 import argparse, json, os
 from pathlib import Path
 from safetensors import safe_open
+from runtime.platos_key.config import donor_size, validate_donor
 from .paths import (
     DIFFUSION_DIR, TEXT_ENCODER_DIR, VIDEO_VAE_DIR, AUDIO_VAE_DIR,
     EXPECTED_FL2VA, EXPECTED_REF2VA, EXPECTED_TE,
@@ -210,6 +211,12 @@ def _resolve_override_or_scan(raw, folder: Path, expected: str, label: str, kind
     if raw:
         p = Path(raw).expanduser().resolve()
         if p.is_file():
+            if kind == "text_encoder" and donor_size(p):
+                try:
+                    validate_donor(p)
+                    return p, None
+                except Exception as e:
+                    return None, f"Plato's Key: {e}"
             experimental = _is_experimental_diffusion_override(raw, kind)
             if experimental is not None:
                 return experimental, None
@@ -328,7 +335,11 @@ def validate(require_vae=True, mode="both", fl2va_path=None, ref2va_path=None, t
 
     if te:
         try:
-            ok, te_kind, hits, n, qmd = inspect_text_encoder(te)
+            if donor_size(te):
+                size = validate_donor(te)
+                ok, te_kind, hits, n, qmd = True, f"platos_key_qwen35_{size}", {"matching_adapter": True}, len(_keys(te)[0]), None
+            else:
+                ok, te_kind, hits, n, qmd = inspect_text_encoder(te)
             info.append(("text_encoder", te, ok, {**hits, "format": te_kind}, n, qmd))
             if not ok:
                 errors.append(

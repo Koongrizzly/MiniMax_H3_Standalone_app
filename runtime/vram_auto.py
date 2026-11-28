@@ -95,6 +95,13 @@ def estimate_text_encoder_vram_gib(
             # references add a small safety increment without pretending to model
             # exact tokenization at launcher time.
             ref2va_floor = 30.50 + 0.50 * max(0, reference_items - 1)
+            # Plato donors have smaller resident weights. Preserve the original
+            # conservative activation allowance (~14 GiB), rather than applying
+            # the entire native 32B peak to every donor. Video references retain
+            # the legacy floor because their token/activation load is unmeasured.
+            from runtime.platos_key.config import donor_size
+            if donor_size(text_encoder_path) and not ref_video_count:
+                ref2va_floor = base + 14.0 + 0.50 * max(0, reference_items - 1)
             return max(base, ref2va_floor)
     return base
 

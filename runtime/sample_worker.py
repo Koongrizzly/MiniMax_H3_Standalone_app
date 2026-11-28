@@ -2,6 +2,7 @@ from __future__ import annotations
 import argparse, os, gc
 from pathlib import Path
 import torch
+from runtime.platos_key.loader import load_h3_clip
 from runtime.memory_diag import log_mem, log_mem_throttled, install_sampling_block_trace, install_comfy_load_trace
 from runtime import vram_manager as _vram_manager_module
 from runtime.vram_manager import VRAMManager, VRAMManagerConfig
@@ -148,7 +149,7 @@ def main():
     if ns.extended_logging or (manager is not None and manager.is_stage_managed('text')):
         qwen_patch=_install_qwen_layer_trace(manager)
     print('Loading MiniMax H3 text encoder...', flush=True)
-    clip=comfy.sd.load_clip([ns.text_encoder], clip_type=comfy.sd.CLIPType.MINIMAX)
+    clip=load_h3_clip(ns.text_encoder)
     if ns.extended_logging: log_mem('after text encoder object load')
     # build_conditioning() tokenizes internally, so make a matching token set here
     # solely to force the lazy Qwen residency load under V11.6 admission control.
