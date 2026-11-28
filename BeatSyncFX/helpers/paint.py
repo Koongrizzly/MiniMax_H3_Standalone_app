@@ -370,6 +370,76 @@ def overlay_frame(filepath: str, local_seconds: float, speed: float = 1.0):
     return frames[idx][1]
 
 
+def clock_seconds(event, t):
+    """Interpolate clock time over the event range, independent of playback state."""
+    start = float(event.get('start', 0))
+    end = float(event.get('end', start))
+    progress = clamp((t - start) / (end - start)) if end > start else 0.0
+    first = float(event.get('clock_from', 5 * 3600))
+    last = float(event.get('clock_to', 17 * 3600))
+    # An earlier end time means the following day. Explicit days allow longer spans.
+    last += max(0, int(event.get('clock_days', 0))) * 86400
+    if last < first:
+        last += 86400
+    return first + (last - first) * progress
+
+
+def clock_text(seconds, show_seconds=False):
+    value = int(seconds + 1e-7) % 86400
+    hour, minute, second = value // 3600, value // 60 % 60, value % 60
+    suffix = 'AM' if hour < 12 else 'PM'
+    return f'{hour % 12 or 12}:{minute:02}' + (f':{second:02}' if show_seconds else '') + f' {suffix}'
+
+
+def _draw_clock(p, w, h, t, event, project):
+    start, end = float(event.get('start', 0)), float(event.get('end', 0))
+    if not start <= t < end:
+        return
+    seconds = clock_seconds(event, t)
+    x, y = w * float(event.get('x', 50)) / 100, h * float(event.get('y', 50)) / 100
+    size = max(8, float(event.get('size', 180))) * min(w / 1280, h / 720)
+    ink = event.get('color', '#FFFFFF')
+    fade = event_fade(event, t, start, end) * clamp(float(event.get('opacity', 100)) / 100)
+    if event.get('clock_mode', 'Analog') == 'Digital':
+        draw_text(p, clock_text(seconds, event.get('clock_seconds', False)), x, y, size * .28,
+                  event.get('font_family', 'Consolas'), ink, opacity=fade,
+                  tilt=float(event.get('rotation', 0)))
+        return
+    p.save()
+    try:
+        p.setOpacity(p.opacity() * fade)
+        p.translate(x, y)
+        p.rotate(float(event.get('rotation', 0)))
+        r = size / 2
+        fill = QColor(event.get('clock_face_color', '#101820'))
+        fill.setAlphaF(clamp(float(event.get('clock_face_opacity', 0)) / 100))
+        p.setBrush(fill)
+        p.setPen(QPen(color(ink), max(1, size * .012)))
+        p.drawEllipse(QPointF(0, 0), r, r)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for tick in range(60):
+            angle = tick * math.tau / 60 - math.pi / 2
+            inner = r * (.80 if tick % 5 == 0 else .90)
+            p.setPen(QPen(color(ink), max(1, size * (.012 if tick % 5 == 0 else .004))))
+            p.drawLine(QPointF(math.cos(angle) * inner, math.sin(angle) * inner),
+                       QPointF(math.cos(angle) * r * .96, math.sin(angle) * r * .96))
+        for fraction, length, width in ((seconds / 43200, .51, .026), (seconds / 3600, .73, .016)):
+            angle = fraction * math.tau - math.pi / 2
+            p.setPen(QPen(color(ink), max(1, size * width), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(0, 0), QPointF(math.cos(angle) * r * length, math.sin(angle) * r * length))
+        if event.get('clock_seconds', False):
+            angle = seconds / 60 * math.tau - math.pi / 2
+            p.setPen(QPen(color(ink), max(1, size * .005)))
+            p.drawLine(QPointF(0, 0), QPointF(math.cos(angle) * r * .80, math.sin(angle) * r * .80))
+        p.setBrush(color(ink))
+        p.drawEllipse(QPointF(0, 0), size * .018, size * .018)
+        if event.get('clock_ampm', True):
+            draw_text(p, 'AM' if int(seconds) % 86400 < 43200 else 'PM', 0, r * .55,
+                      size * .10, event.get('font_family', 'Consolas'), ink, opacity=fade)
+    finally:
+        p.restore()
+
+
 def _draw_countdown(p, w, h, t, event, project):
     start, target = float(event.get('start', 0)), float(event.get('end', 0))
     if not start <= t < target:
@@ -1241,6 +1311,9 @@ def _draw_event_inner(p: QPainter, w: int, h: int, t: float, event: dict, projec
     y = h * float(event.get('y', 50))/100
     size = float(event.get('size', 85)) * sf
     kind = event.get('style', 'Stamp')
+    if kind == 'Clock':
+        _draw_clock(p, w, h, t, event, project)
+        return
     if kind == 'Speech Balloon / Callout':
         _draw_speech_balloon(p,w,h,t,event)
         return

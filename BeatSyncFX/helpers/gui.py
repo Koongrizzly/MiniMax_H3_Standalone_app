@@ -8,7 +8,7 @@ import sys
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal, QThread, QProcess
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal, QThread, QProcess, QTime
 from PySide6.QtGui import QColor, QFontDatabase, QImage, QKeySequence, QPainter, QShortcut, QFont, QFontMetricsF
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QMessageBox, QColorDialog, QProgressBar, QPushButton, QScrollArea, QSlider, QSpinBox,
     QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit,
     QVBoxLayout, QWidget, QHeaderView, QInputDialog, QDialog, QRadioButton, QButtonGroup,
-    QTreeWidget, QTreeWidgetItem, QAbstractItemView,
+    QTreeWidget, QTreeWidgetItem, QAbstractItemView, QTimeEdit,
 )
 
 from .core import (ROOT, new_project, load_project, save_project, load_settings,
@@ -48,6 +48,14 @@ class NoWheelSpin(QSpinBox):
 class NoWheelDoubleSpin(QDoubleSpinBox):
     def wheelEvent(self, event):
         event.ignore()
+
+
+class NoWheelTimeEdit(QTimeEdit):
+    def wheelEvent(self, event):
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
 
 
 def valid_hex_color(value, fallback='#FFFFFF'):
@@ -1187,7 +1195,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.snap)
         # Browser-only organization: the underlying effect style strings stay unchanged.
         self.effect_style = fixed_combo(
-            ['Text Overlay', 'Pop Open', 'Side Slam', 'Stamp', 'Slide in', 'Beat punch',
+            ['Clock', 'Text Overlay', 'Pop Open', 'Side Slam', 'Stamp', 'Slide in', 'Beat punch',
              'Wobble', 'Glitch', 'Neon tag', *MOTION_STUDIO_STYLES,
              *('Beat: '+name for name in BEAT_EFFECTS)], 'Echo Typography')
         self.effect_style.hide()  # Keep compatibility with all existing effect handlers.
@@ -1365,10 +1373,11 @@ class MainWindow(QMainWindow):
           'Halftone Burst', 'Warning Stripes', *('Beat: '+name for name in BEAT_EFFECTS))),
         ('Tracking & HUD', '#75AADB', ('Radar Sweep', 'Speedometer HUD', 'Warning Meter',
           'Scanning HUD', 'Linked Callout', 'Data Card', 'Analysis Panel / Counter',
-          'Planar Overlay')),
+          'Planar Overlay', 'Clock')),
         ('Shapes & Motion', '#C8A1CF', ('Animated Arrows', 'Arrow Impact', 'Rotary Mechanism')),
     )
     _EFFECT_DESCRIPTIONS = {
+        'Clock': 'Analog or digital AM/PM clock advancing between chosen times over its timeline range',
         'Text Overlay': 'Static text over your video',
         'Pop Open': 'Text pops into view', 'Side Slam': 'Text slams in from the side',
         'Stamp': 'Text lands like a stamp', 'Slide in': 'Text slides into place',
@@ -2791,6 +2800,44 @@ class MainWindow(QMainWindow):
         row=QHBoxLayout();row.addWidget(button('Cancel',dlg.reject));row.addWidget(button('Apply',apply));form.addRow(row)
         dlg.exec()
 
+    def edit_clock_effect(self, ev):
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Edit Clock')
+        layout = QVBoxLayout(dlg)
+        form = QFormLayout(); layout.addLayout(form)
+        mode = fixed_combo(['Analog', 'Digital'], ev.get('clock_mode', 'Analog'))
+        first, last = NoWheelTimeEdit(), NoWheelTimeEdit()
+        for widget, key, default in ((first, 'clock_from', 18000), (last, 'clock_to', 61200)):
+            widget.setDisplayFormat('hh:mm:ss AP')
+            widget.setTime(QTime(0, 0).addSecs(int(ev.get(key, default)) % 86400))
+        days = spin_int(0, 365, int(ev.get('clock_days', 0)))
+        start = spin_double(0, 999999, float(ev.get('start', 0)), 3, .1)
+        end = spin_double(0, 999999, float(ev.get('end', 10)), 3, .1)
+        seconds = QCheckBox('Show seconds'); seconds.setChecked(bool(ev.get('clock_seconds', False)))
+        ampm = QCheckBox('Show AM/PM on analog face'); ampm.setChecked(bool(ev.get('clock_ampm', True)))
+        face = spin_int(0, 100, int(ev.get('clock_face_opacity', 0)))
+        for label, widget in [('Display:', mode), ('Clock starts at:', first), ('Clock ends at:', last),
+                              ('Additional end days:', days), ('Timeline start (s):', start),
+                              ('Timeline end (s):', end), ('', seconds), ('', ampm),
+                              ('Analog face opacity %:', face)]:
+            form.addRow(label, widget)
+        full = button('Use whole video', lambda: (start.setValue(0), end.setValue(float(self.project.get('duration') or end.value()))))
+        layout.addWidget(full)
+        row = QHBoxLayout(); layout.addLayout(row)
+        def accept():
+            if end.value() <= start.value():
+                QMessageBox.information(dlg, 'Clock range', 'Timeline End must be after Start.'); return
+            dlg.accept()
+        row.addWidget(button('Apply', accept)); row.addWidget(button('Cancel', dlg.reject))
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+        ev.update(clock_mode=mode.currentText(), clock_from=QTime(0, 0).secsTo(first.time()),
+                  clock_to=QTime(0, 0).secsTo(last.time()), clock_days=days.value(),
+                  start=start.value(), end=end.value(), clock_seconds=seconds.isChecked(),
+                  clock_ampm=ampm.isChecked(), clock_face_opacity=face.value())
+        self.refresh_event_table(); self.preview.update(); self.effects_timeline.update()
+        return True
+
     def edit_composite_effect(self):
         rows=sorted({item.row() for item in self.event_table.selectedItems()})
         if not rows:
@@ -2800,6 +2847,8 @@ class MainWindow(QMainWindow):
         if idx>=len(self.project.get('events',[])):return
         ev=self.project['events'][idx]
         style=ev.get('style','')
+        if style == 'Clock':
+            self.edit_clock_effect(ev); return
         if style.startswith('Beat: '):
             self.edit_screen_beat_effect(ev, idx); return
         if style not in ('Linked Callout','Data Card','Analysis Panel / Counter','Text Reveal','Planar Overlay','Scramble Title','Rolling Number','Speech Balloon / Callout',
@@ -2996,7 +3045,7 @@ class MainWindow(QMainWindow):
         is_text=style in ('Text Overlay','Pop Open','Side Slam','Stamp','Slide in',
                           'Beat punch','Wobble','Glitch','Neon tag','Echo Typography',
                           'Word Storm','Corner Label','Scrolling Ticker','Text Reveal','Scramble Title','Rolling Number','Speech Balloon / Callout')
-        self.composite_edit_button.setVisible(style.startswith('Beat: ') or style in ('Linked Callout','Data Card','Analysis Panel / Counter','Text Reveal','Planar Overlay','Scramble Title','Rolling Number','Speech Balloon / Callout','Equalizer 3-Band','Equalizer 12-Band','Equalizer LED','Equalizer Radial','Equalizer Mirror'))
+        self.composite_edit_button.setVisible(style.startswith('Beat: ') or style in ('Clock','Linked Callout','Data Card','Analysis Panel / Counter','Text Reveal','Planar Overlay','Scramble Title','Rolling Number','Speech Balloon / Callout','Equalizer 3-Band','Equalizer 12-Band','Equalizer LED','Equalizer Radial','Equalizer Mirror'))
         self.typography_panel.setVisible(is_text)
         self.frame_panel.setVisible(is_frame)
         self.line_panel.setVisible(is_line)
@@ -3009,6 +3058,18 @@ class MainWindow(QMainWindow):
         if current is None or current.isHidden() or not current.data(0, Qt.ItemDataRole.UserRole):
             self.status.setText('Select a visible effect first.'); return
         style = self.effect_style.currentText()
+        if style == 'Clock':
+            ev = dict(style='Clock', start=0, end=float(self.project.get('duration') or 10),
+                      text='', x=87, y=18, size=180, color='#FFFFFF', opacity=100,
+                      rotation=0, font_family='Consolas', fade_in=0, fade_out=0,
+                      clock_mode='Analog', clock_from=18000, clock_to=61200,
+                      clock_days=0, clock_seconds=False, clock_ampm=True, clock_face_opacity=0)
+            if self.edit_clock_effect(ev):
+                self.project.setdefault('events', []).append(ev)
+                self.refresh_event_table()
+                self.event_table.selectRow(len(self.project['events']) - 1)
+                self.preview.update(); self.effects_timeline.update()
+            return
         start = round(self.current_time(), 3)
         if self.project['options'].get('snap_events', True) and self.project.get('beat_analysis_source')==self._band_audio_signature():
             start = round(snap_beat(start, self.project['bpm'], self.project['t0']), 3)
@@ -3703,7 +3764,7 @@ class MainWindow(QMainWindow):
             value=float(item.text()) if key in ('start','end','x','y','size') else item.text().strip()
             if key=='end' and value<=ev['start']:raise ValueError()
             if key=='start' and value>=ev['end']:raise ValueError()
-            if key=='style' and value not in (*('Beat: '+name for name in BEAT_EFFECTS),'Text Overlay','Stamp','Slide in','Side Slam','Pop Open','Beat punch','Wobble','Glitch','Neon tag','Countdown','Image / GIF',*MOTION_STUDIO_STYLES):
+            if key=='style' and value not in (*('Beat: '+name for name in BEAT_EFFECTS),'Clock','Text Overlay','Stamp','Slide in','Side Slam','Pop Open','Beat punch','Wobble','Glitch','Neon tag','Countdown','Image / GIF',*MOTION_STUDIO_STYLES):
                 raise ValueError()
             ev[key]=value
         except ValueError:
