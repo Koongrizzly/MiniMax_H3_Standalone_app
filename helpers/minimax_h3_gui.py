@@ -6924,9 +6924,10 @@ class MainWindow(QMainWindow):
         proc = getattr(self, "_plato_download_proc", None)
         if proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
             return
-        missing = [p.name for p in [adapter_path(size), *(TOKENIZER_DIR / n for n in TOKENIZER_FILES)] if not p.is_file()]
+        from runtime.platos_key.config import missing_dependencies, selected_variant, VARIANT_LABELS
+        missing = [p.name for p in missing_dependencies(size)]
         if not missing:
-            self.plato_encoder_status.setText(f"Qwen3.5 {size}: local dependencies present (validated by worker).")
+            self.plato_encoder_status.setText(f"Qwen3.5 {size} + {VARIANT_LABELS[selected_variant(size)]}: local dependencies present.")
             self.save_last()
             return
         if QMessageBox.question(self, "Prepare Plato's Key", "Reuse the selected checkpoint in place and download only missing dependencies?\n\n" + "\n".join(missing)) == QMessageBox.StandardButton.Yes:
@@ -6940,7 +6941,7 @@ class MainWindow(QMainWindow):
         if proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
             QMessageBox.information(self, "Plato's Key", "A download is already running.")
             return
-        choices = ["Prepare currently selected checkpoint", "Select existing Qwen3.5 checkpoint", "Download new Qwen3.5 checkpoint", "Native Qwen3-VL 32B (auto-scan)"]
+        choices = ["Prepare currently selected checkpoint", "Select existing Qwen3.5 checkpoint", "Download new Qwen3.5 checkpoint", "Choose / update Plato adapter", "Native Qwen3-VL 32B (auto-scan)"]
         choice, ok = QInputDialog.getItem(self, "Video text encoder", "Choose action:", choices, 0, False)
         if not ok:
             return
@@ -6948,6 +6949,8 @@ class MainWindow(QMainWindow):
             self.text_encoder_model.edit.clear(); self.save_last()
             self.plato_encoder_status.setText("Native encoder auto-scan selected.")
             return
+        if choice == "Choose / update Plato adapter":
+            self._choose_plato_adapter(); return
         if choice in choices[:2]:
             path = self.text_encoder_model.path()
             if choice == choices[1]:
@@ -6971,7 +6974,26 @@ class MainWindow(QMainWindow):
             return
         self._start_plato_download(size, target, existing=False)
 
-    def _start_plato_download(self, size, target, existing):
+    def _choose_plato_adapter(self):
+        from runtime.platos_key.config import donor_size, selected_variant, variants, VARIANT_LABELS
+        path = self.text_encoder_model.path()
+        size = donor_size(path)
+        if not size or not Path(path).is_file():
+            QMessageBox.information(self, "Plato's Key", "Select an existing Qwen3.5 BF16 checkpoint first.")
+            return
+        if any(j.get("state") not in ("finished", "failed", "cancelled") for j in self.queue_jobs):
+            QMessageBox.information(self, "Plato's Key", "Finish or cancel all queued jobs before switching an adapter. Adapter selection is shared by jobs using this encoder size.")
+            return
+        available = list(variants(size))
+        labels = [VARIANT_LABELS[v] for v in available]
+        current = selected_variant(size)
+        chosen, ok = QInputDialog.getItem(self, "Plato's Key adapter", f"Qwen3.5 {size} — select adapter (existing checkpoint is reused):", labels, available.index(current), False)
+        if not ok:
+            return
+        variant = available[labels.index(chosen)]
+        self._start_plato_download(size, Path(path), existing=True, variant=variant)
+
+    def _start_plato_download(self, size, target, existing, variant=None):
         proc = QProcess(self)
         self._plato_download_proc = proc
         self.plato_encoder_button.setEnabled(False)
@@ -6991,7 +7013,8 @@ class MainWindow(QMainWindow):
                 self.plato_encoder_status.setText(f"Preparation failed (exit {code}); see log.")
                 return
             self.text_encoder_model.edit.setText(str(target)); self.save_last()
-            self.plato_encoder_status.setText(f"Selected Qwen3.5 {size} (experimental).")
+            from runtime.platos_key.config import selected_variant, VARIANT_LABELS
+            self.plato_encoder_status.setText(f"Selected Qwen3.5 {size} + {VARIANT_LABELS[selected_variant(size)]}.")
         def failed(error):
             if error == QProcess.ProcessError.FailedToStart:
                 unlock()
@@ -6999,7 +7022,10 @@ class MainWindow(QMainWindow):
         proc.readyReadStandardOutput.connect(read)
         proc.finished.connect(finish)
         proc.errorOccurred.connect(failed)
-        proc.start(str(PYTHON), ["-m", "runtime.platos_key.download", size, "--existing" if existing else "--destination", str(target if existing else target.parent)])
+        args = ["-m", "runtime.platos_key.download", size, "--existing" if existing else "--destination", str(target if existing else target.parent)]
+        if variant is not None:
+            args += ["--variant", variant]
+        proc.start(str(PYTHON), args)
 
     def open_supported_checkpoint_browser(self):
         # Start provisioning immediately on popup open. Usually this finishes while
@@ -8724,7 +8750,8 @@ exit /b %RC%
         proc = getattr(self, "_plato_download_proc", None)
         if proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
             self._generation_notice("warning", "Plato's Key", "Wait for encoder preparation to finish, then generate."); return
-        if size and (not adapter_path(size).is_file() or any(not (TOKENIZER_DIR / n).is_file() for n in TOKENIZER_FILES)):
+        from runtime.platos_key.config import missing_dependencies
+        if size and missing_dependencies(size):
             self._plato_existing_selected(self.text_encoder_model.path()); return
         prompt=self.prompt.toPlainText().strip()
         if not prompt: self._generation_notice("warning", "Prompt required","Enter a prompt before adding the job to the queue."); return
