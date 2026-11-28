@@ -749,6 +749,7 @@ class LoraPathRow(QWidget):
 
 class ModelPathRow(QWidget):
     """Optional model override: one safetensors file OR a folder containing it."""
+    file_selected = Signal(str)
     def __init__(self, placeholder, parent=None):
         super().__init__(parent)
         lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0)
@@ -762,6 +763,7 @@ class ModelPathRow(QWidget):
         if p:
             _remember_dialog_folder("models", p)
             self.edit.setText(p)
+            self.file_selected.emit(p)
     def browse_folder(self):
         p = QFileDialog.getExistingDirectory(self, "Select model folder", _dialog_start_dir("models", self.edit.text().strip(), ROOT))
         if p:
@@ -1748,6 +1750,23 @@ class MainWindow(QMainWindow):
         )
         self.refmod_assignment_hint.setWordWrap(True)
         rfl.addWidget(self.refmod_assignment_hint)
+        self.refpack_group = QGroupBox("Native H3 RefPacks (experimental)")
+        rp = QVBoxLayout(self.refpack_group)
+        self.refpacks = RefList("Selected packs / bundles (ordered)", "Native RefPacks (*.safetensors *.json)", 15, ordered_slots=True)
+        rp.addWidget(self.refpacks)
+        buttons = QHBoxLayout()
+        self.refpack_create_button = QPushButton("Create RefPack…")
+        self.refpack_create_button.clicked.connect(self._create_refpack_dialog)
+        buttons.addWidget(self.refpack_create_button)
+        for label, callback in (("Load from library…", self._load_refpacks), ("Save bundle…", self._save_refpack_bundle), ("Inspect / preview prompt", self._preview_refpacks)):
+            b = QPushButton(label); b.clicked.connect(callback); buttons.addWidget(b)
+        rp.addLayout(buttons)
+        self.refpack_auto_outfit = QCheckBox("Auto outfit (one character + one outfit only)"); self.refpack_auto_outfit.setChecked(True)
+        self.refpack_raw = QCheckBox("Use raw structured prompt (skip compiler)")
+        rp.addWidget(self.refpack_auto_outfit); rp.addWidget(self.refpack_raw)
+        hint = QLabel("Use Subject 1, Outfit 1, Location 1, Motion 1, Item 1 or native Audio tags. Packs precede raw images/audio in native numbering. RefMods and raw video cannot be mixed with packs yet."); hint.setWordWrap(True); rp.addWidget(hint)
+        rfl.addWidget(self.refpack_group)
+
         v.addWidget(self.ref_group)
 
         loras = QGroupBox("LoRA adapters (up to 3)"); lf = QFormLayout(loras)
@@ -3156,6 +3175,7 @@ class MainWindow(QMainWindow):
         return max(candidates, key=lambda j: float(j.get("created_at") or 0))
 
     def _start_next_pending(self):
+        if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning: return
         if getattr(self, "_codex_defer_start", False):
             return
         if self.proc and self.proc.state()!=QProcess.ProcessState.NotRunning: return
@@ -4210,6 +4230,7 @@ class MainWindow(QMainWindow):
                         "Use current Generation settings to synchronize, if desired.\n"
                     )
                 self._timeline_ref_audio_subjects = [int(x) for x in (settings.get("ref_audio_subjects") or [])]
+                settings["refpacks"] = []  # Timeline RefPacks not enabled in v1
                 self.apply_settings(settings)
                 before = len(self.queue_jobs)
                 # generate() normally resolves Continue last result from the global
@@ -5818,6 +5839,14 @@ class MainWindow(QMainWindow):
         mf.addRow("FL2VA checkpoint", self.fl2va_model)
         mf.addRow("Ref2VA checkpoint", self.ref2va_model)
         mf.addRow("Text encoder", self.text_encoder_model)
+        self.plato_encoder_button = QPushButton("Prepare / download Plato's Key (experimental)")
+        self.plato_encoder_button.clicked.connect(self.select_plato_encoder)
+        self.text_encoder_model.file_selected.connect(self._plato_existing_selected)
+        self.text_encoder_model.edit.editingFinished.connect(lambda: self._plato_existing_selected(self.text_encoder_model.path()))
+        mf.addRow(self.plato_encoder_button)
+        self.plato_encoder_status = QLabel("Optional Qwen3.5 video encoder. Clear the Text encoder path to restore native auto-scan.")
+        self.plato_encoder_status.setWordWrap(True)
+        mf.addRow(self.plato_encoder_status)
         mf.addRow("Video VAE", self.video_vae_model)
         mf.addRow("Audio VAE", self.audio_vae_model)
         self.use_hybrid_model.toggled.connect(self._sync_hybrid_model_ui)
@@ -6169,7 +6198,7 @@ class MainWindow(QMainWindow):
         self.output_name.setToolTip("Optional MP4 filename. Leave empty to create a timestamped filename automatically.")
         self.fl2va_model.setToolTip("Optional FL2VA INT4 checkpoint override. Select a .safetensors file or its folder. Leave empty for the install default.")
         self.ref2va_model.setToolTip("Optional Ref2VA INT4 checkpoint override. Select a .safetensors file or its folder. Leave empty for the install default.")
-        self.text_encoder_model.setToolTip("Optional Qwen3-VL text-encoder override. Select a .safetensors file or its folder. Leave empty for the install default.")
+        self.text_encoder_model.setToolTip("Optional native Qwen3-VL override or validated Plato Qwen3.5 BF16 file. Leave empty for native auto-scan.")
         self.video_vae_model.setToolTip("Visual/video VAE home is models\\minimax_h3\\video_vae. Leave blank to scan that folder recursively for a compatible single-file video VAE; or select a specific file/folder.")
         self.audio_vae_model.setToolTip("Leave blank to scan models\\minimax_h3\\audio_vae recursively for a compatible audio VAE; or select a specific file/folder.")
         self.extended_logging.setToolTip(
@@ -6299,6 +6328,7 @@ class MainWindow(QMainWindow):
         for widget in (self.ref2va_raw_note, self.ref2va_size_label, self.ref_size,
                        self.ref_images, self.ref_videos, self.ref_audios, self.lock_source_audio):
             widget.setVisible(i == 2)
+        self.refpack_group.setVisible(i == 2)
         self.t2va_use_refmods.setVisible(i == 0)
         self.import_batch_button.setVisible(i == 2)
         self.create_batch_button.setVisible(i == 2)
@@ -6768,6 +6798,91 @@ class MainWindow(QMainWindow):
                 "Could not automatically prepare aria2c.exe.\n\n" + message,
             )
 
+    def _plato_existing_selected(self, path):
+        from runtime.platos_key.config import donor_size, adapter_path, TOKENIZER_DIR, TOKENIZER_FILES
+        size = donor_size(path)
+        if not size or not Path(path).is_file():
+            return
+        proc = getattr(self, "_plato_download_proc", None)
+        if proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
+            return
+        missing = [p.name for p in [adapter_path(size), *(TOKENIZER_DIR / n for n in TOKENIZER_FILES)] if not p.is_file()]
+        if not missing:
+            self.plato_encoder_status.setText(f"Qwen3.5 {size}: local dependencies present (validated by worker).")
+            self.save_last()
+            return
+        if QMessageBox.question(self, "Prepare Plato's Key", "Reuse the selected checkpoint in place and download only missing dependencies?\n\n" + "\n".join(missing)) == QMessageBox.StandardButton.Yes:
+            self._start_plato_download(size, Path(path), existing=True)
+        else:
+            self.plato_encoder_status.setText("Missing Plato dependencies. Use Prepare / download before generation.")
+
+    def select_plato_encoder(self):
+        from runtime.platos_key.config import donor_path, donor_size, BASE
+        proc = getattr(self, "_plato_download_proc", None)
+        if proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(self, "Plato's Key", "A download is already running.")
+            return
+        choices = ["Prepare currently selected checkpoint", "Select existing Qwen3.5 checkpoint", "Download new Qwen3.5 checkpoint", "Native Qwen3-VL 32B (auto-scan)"]
+        choice, ok = QInputDialog.getItem(self, "Video text encoder", "Choose action:", choices, 0, False)
+        if not ok:
+            return
+        if choice == choices[-1]:
+            self.text_encoder_model.edit.clear(); self.save_last()
+            self.plato_encoder_status.setText("Native encoder auto-scan selected.")
+            return
+        if choice in choices[:2]:
+            path = self.text_encoder_model.path()
+            if choice == choices[1]:
+                path, _ = QFileDialog.getOpenFileName(self, "Select existing Qwen3.5 BF16 checkpoint", _dialog_start_dir("models", path, ROOT / "models"), MODEL_FILTER)
+                if not path: return
+            if not donor_size(path) or not Path(path).is_file():
+                QMessageBox.warning(self, "Plato's Key", "Select an existing supported Qwen3.5 2B, 4B or 9B BF16 checkpoint file.")
+                return
+            self.text_encoder_model.edit.setText(path)
+            self._plato_existing_selected(path)
+            return
+        sizes = ["2b", "4b", "9b"]
+        size, ok = QInputDialog.getItem(self, "Download Qwen3.5", "Encoder size (BF16):", sizes, 0, False)
+        if not ok: return
+        folder = QFileDialog.getExistingDirectory(self, "Choose checkpoint storage folder", _dialog_start_dir("models", self.text_encoder_model.path(), ROOT / "models"))
+        if not folder: return
+        target = Path(folder) / donor_path(size).name
+        if target.is_file():
+            self.text_encoder_model.edit.setText(str(target)); self._plato_existing_selected(str(target)); return
+        if QMessageBox.question(self, "Download Plato's Key", f"Download checkpoint to {target} and prepare missing dependencies?") != QMessageBox.StandardButton.Yes:
+            return
+        self._start_plato_download(size, target, existing=False)
+
+    def _start_plato_download(self, size, target, existing):
+        proc = QProcess(self)
+        self._plato_download_proc = proc
+        self.plato_encoder_button.setEnabled(False)
+        self.text_encoder_model.setEnabled(False)
+        self.plato_encoder_status.setText(f"Preparing Qwen3.5 {size}; see log.")
+        proc.setWorkingDirectory(str(ROOT))
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        def read():
+            chunk = bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+            if chunk: self.append_log(chunk)
+        def unlock():
+            self.plato_encoder_button.setEnabled(True)
+            self.text_encoder_model.setEnabled(True)
+        def finish(code, status):
+            read(); unlock()
+            if code != 0 or status != QProcess.ExitStatus.NormalExit:
+                self.plato_encoder_status.setText(f"Preparation failed (exit {code}); see log.")
+                return
+            self.text_encoder_model.edit.setText(str(target)); self.save_last()
+            self.plato_encoder_status.setText(f"Selected Qwen3.5 {size} (experimental).")
+        def failed(error):
+            if error == QProcess.ProcessError.FailedToStart:
+                unlock()
+                self.plato_encoder_status.setText("Could not start optional encoder downloader.")
+        proc.readyReadStandardOutput.connect(read)
+        proc.finished.connect(finish)
+        proc.errorOccurred.connect(failed)
+        proc.start(str(PYTHON), ["-m", "runtime.platos_key.download", size, "--existing" if existing else "--destination", str(target if existing else target.parent)])
+
     def open_supported_checkpoint_browser(self):
         # Start provisioning immediately on popup open. Usually this finishes while
         # the Hugging Face checkpoint list is loading, so the downloader is ready
@@ -7033,7 +7148,7 @@ class MainWindow(QMainWindow):
             "glue_results": self.glue_results.isChecked(), "continue_last_result": self.continue_last_result.isChecked(),
             "continue_audio_memory": self.continue_audio_memory.isChecked(), "latent_continuation": self.latent_continuation.isChecked(),
             "combine_frames_latent": self.combine_frames_latent.isChecked(),
-            "ref_size": self.ref_size.currentText(), "ref_images": self.ref_images.paths(), "ref_videos": self.ref_videos.paths(), "ref_audios": self.ref_audios.paths(), "refmods": self.refmods.paths(), "refmod_qwen_vision": self.refmod_qwen_vision.isChecked(), "t2va_use_refmods": self.t2va_use_refmods.isChecked(), "lock_source_audio": self.lock_source_audio.isChecked(),
+            "refpacks": self.refpacks.paths(), "refpack_auto_outfit": self.refpack_auto_outfit.isChecked(), "refpack_raw": self.refpack_raw.isChecked(), "ref_size": self.ref_size.currentText(), "ref_images": self.ref_images.paths(), "ref_videos": self.ref_videos.paths(), "ref_audios": self.ref_audios.paths(), "refmods": self.refmods.paths(), "refmod_qwen_vision": self.refmod_qwen_vision.isChecked(), "t2va_use_refmods": self.t2va_use_refmods.isChecked(), "lock_source_audio": self.lock_source_audio.isChecked(),
             "cfg": self.cfg.value(), "shift": self.shift.value(), "audio_shift": self.audio_shift.value(), "sampler": self.sampler.currentText(), "scheduler": self.scheduler.currentText(),
             "output_folder": self.output_folder.path(), "output_name": self.output_name.text().strip(), "extended_logging": self.extended_logging.isChecked(), "tile_debugging": self.tile_debugging.isChecked(),
             "system_hud": self.system_hud_toggle.isChecked(),
@@ -7092,6 +7207,7 @@ class MainWindow(QMainWindow):
             self.continue_video.edit.setText("" if continue_last_setting else d.get("continue_video", ""))
             ctx=int(d.get("continue_context_frames",90)); idx=self.continue_context.findData(ctx); self.continue_context.setCurrentIndex(idx if idx >= 0 else 4)
             self.glue_results.setChecked(bool(d.get("glue_results", False))); self.continue_audio_memory.setChecked(bool(d.get("continue_audio_memory", False))); self.latent_continuation.setChecked(bool(d.get("latent_continuation", False))); self.combine_frames_latent.setChecked(bool(d.get("combine_frames_latent", False))); self._sync_continue_video_options()
+            self.refpacks.set_paths(d.get("refpacks", [])); self.refpack_auto_outfit.setChecked(bool(d.get("refpack_auto_outfit", True))); self.refpack_raw.setChecked(bool(d.get("refpack_raw", False)))
             self.ref_size.setCurrentText(d.get("ref_size", "match")); self.ref_images.set_paths(d.get("ref_images", [])); self.ref_videos.set_paths(d.get("ref_videos", [])); self.ref_audios.set_paths(d.get("ref_audios", [])); self.refmods.set_paths(d.get("refmods", [])); self.refmod_qwen_vision.setChecked(bool(d.get("refmod_qwen_vision", False))); self.t2va_use_refmods.setChecked(bool(d.get("t2va_use_refmods", False))); self.lock_source_audio.setChecked(bool(d.get("lock_source_audio", False)))
             self.cfg.setValue(float(d.get("cfg", 1.0))); self.shift.setValue(float(d.get("shift", 12))); self.audio_shift.setValue(float(d.get("audio_shift", 3))); self.sampler.setCurrentText(d.get("sampler", "euler")); self.scheduler.setCurrentText(d.get("scheduler", "simple"))
             # Backward compatibility with the first GUI patch's single output field.
@@ -7763,8 +7879,92 @@ exit /b %RC%
         except Exception as exc:
             self.append_log(f"[LLM] Automatic Prompt Builder model unload warning: {exc}\n")
 
+    def _load_refpacks(self):
+        from helpers.refpacks import LIBRARY, expand, header
+        LIBRARY.mkdir(parents=True, exist_ok=True)
+        paths, _ = QFileDialog.getOpenFileNames(self, "Load native RefPacks", str(LIBRARY), "Native RefPacks (*.safetensors *.json)")
+        if not paths: return
+        try:
+            combined = self.refpacks.paths() + paths
+            for p in expand(combined): header(p)
+            self.refpacks.set_paths(combined)
+        except Exception as exc: QMessageBox.warning(self, "RefPacks", str(exc))
+
+    def _save_refpack_bundle(self):
+        from helpers.refpacks import LIBRARY, save_bundle
+        folder = LIBRARY / "bundles"; folder.mkdir(parents=True, exist_ok=True)
+        path, _ = QFileDialog.getSaveFileName(self, "Save native bundle", str(folder / "bundle.json"), "Bundle (*.json)")
+        if not path: return
+        try: save_bundle(Path(path).with_suffix(".json"), self.refpacks.paths())
+        except Exception as exc: QMessageBox.warning(self, "RefPacks", str(exc))
+
+    def _preview_refpacks(self):
+        from helpers.refpacks import plan
+        try:
+            mapping, compiled, _ = plan(self.refpacks.paths(), self.prompt.toPlainText(), self.refpack_auto_outfit.isChecked(), self.refpack_raw.isChecked(), len(self.ref_images.paths()), 0, len(self.ref_audios.paths()))
+            msg = "\n".join(f"{label}: {p.name} -> {', '.join(markers)}" for p, _, _, label, markers in mapping)
+            dlg = QDialog(self); dlg.setWindowTitle("RefPack mapping and compiled prompt"); dlg.resize(800, 600)
+            layout = QVBoxLayout(dlg); edit = QPlainTextEdit(); edit.setReadOnly(True); edit.setPlainText(msg + "\n\n" + compiled); layout.addWidget(edit); dlg.exec()
+        except Exception as exc: QMessageBox.warning(self, "RefPacks", str(exc))
+
+    def _create_refpack_dialog(self):
+        from helpers.refpacks import LIBRARY, ROLES
+        if not PYTHON.is_file(): QMessageBox.warning(self,"RefPacks","MiniMax environment missing"); return
+        for proc in (self.proc, getattr(self,"_refmod_creation",None), getattr(self,"_refpack_creation",None)):
+            if proc is not None and proc.state()!=QProcess.ProcessState.NotRunning:
+                QMessageBox.warning(self,"RefPacks","Finish the current GPU job first."); return
+        role, ok = QInputDialog.getItem(self,"Create RefPack","Reference role",list(ROLES),0,False)
+        if not ok: return
+        if role in ("Motion","Audio"):
+            filt = "Videos (*.mp4 *.mov *.mkv *.webm *.avi)" if role=="Motion" else "Audio (*.wav *.mp3 *.flac *.m4a *.aac *.ogg)"
+            path, _ = QFileDialog.getOpenFileName(self,"Select source",str(ROOT),filt); paths=[path] if path else []
+        else: paths, _ = QFileDialog.getOpenFileNames(self,"Select up to nine images",str(ROOT),"Images (*.png *.jpg *.jpeg *.webp *.bmp)")
+        if not paths: return
+        if len(paths)>9: QMessageBox.warning(self,"RefPacks","Maximum nine images"); return
+        vae_kind = "audio_vae" if role=="Audio" else "video_vae"
+        vae_row = getattr(self, vae_kind+"_model")
+        vae = vae_row.path(); folder = ROOT / "models" / "minimax_h3" / vae_kind
+        if not vae or not Path(vae).is_file():
+            candidates=list((Path(vae) if vae and Path(vae).is_dir() else folder).rglob("*.safetensors"))
+            vae = str(candidates[0]) if len(candidates)==1 else QFileDialog.getOpenFileName(self,"Select installed H3 VAE",str(folder),"Safetensors (*.safetensors)")[0]
+        if not vae: return
+        edge=512; frames=90
+        if role!="Audio":
+            v,ok=QInputDialog.getItem(self,"Reference resolution","Maximum short edge",["384","512","768","1024"],1,False)
+            if not ok: return
+            edge=int(v)
+        if role=="Motion":
+            v,ok=QInputDialog.getItem(self,"Motion reference","Maximum frames (source assumed 24 fps)",["56","90","124","243"],1,False)
+            if not ok: return
+            frames=int(v)
+        folder=LIBRARY/ROLES[role]; folder.mkdir(parents=True,exist_ok=True)
+        dest,_=QFileDialog.getSaveFileName(self,"Save native RefPack",str(folder/(Path(paths[0]).stem+".safetensors")),"Native RefPack (*.safetensors)")
+        if not dest: return
+        dest=Path(dest).with_suffix(".safetensors")
+        if dest.exists(): QMessageBox.warning(self,"RefPacks","Choose a new filename to avoid changing queued jobs."); return
+        self._unload_prompt_builder_llm_for_generation()
+        proc=QProcess(self); self._refpack_creation=proc; proc.setProgram(str(PYTHON)); proc.setWorkingDirectory(str(ROOT))
+        args=["-m","helpers.refpacks","--role",role,"--vae",vae,"--output",str(dest),"--edge",str(edge),"--frames",str(frames)]
+        for path in paths: args += ["--input",path]
+        proc.setArguments(args); proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.refpack_create_button.setEnabled(False); self.refpack_create_button.setText("Creating RefPack…")
+        proc.readyReadStandardOutput.connect(lambda: self.append_log(bytes(proc.readAllStandardOutput()).decode(errors="replace")))
+        def finished(code, status=None):
+            if getattr(self, "_closing", False): return
+            self.refpack_create_button.setEnabled(True); self.refpack_create_button.setText("Create RefPack…")
+            if code==0 and dest.is_file():
+                if len(self.refpacks.paths())<15: self.refpacks.set_paths(self.refpacks.paths()+[str(dest)])
+                QMessageBox.information(self,"RefPack saved",str(dest))
+            else: QMessageBox.warning(self,"RefPack failed","See MiniMax log for details.")
+            if not getattr(self, "_closing", False): self._start_next_pending()
+        proc.finished.connect(finished)
+        proc.errorOccurred.connect(lambda err: finished(-1) if err==QProcess.ProcessError.FailedToStart else None)
+        proc.start()
+
     def _create_refmod_dialog(self):
         """Create a Full Reference RefMod in an isolated subprocess (never main Qt thread)."""
+        if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "RefPacks busy", "Finish RefPack creation first."); return
         if not PYTHON.is_file():
             QMessageBox.warning(self, "MiniMax environment missing", f"Cannot find: {PYTHON}")
             return
@@ -7854,6 +8054,8 @@ exit /b %RC%
         proc.start()
 
     def _create_voice_refmod_dialog(self):
+        if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "RefPacks busy", "Finish RefPack creation first."); return
         """Encode a voice-only RefMod, separate from the visual RefMod.
 
         Uses GrizzlyMax's existing audio VAE and FFmpeg path in a subprocess.
@@ -8208,9 +8410,10 @@ exit /b %RC%
             # Every batch item is independent. Only non-reference generation
             # settings inherit the frozen GUI snapshot. Never reuse stale
             # images, video, audio, RefMods or their enable switches.
-            for key in ("ref_images", "ref_videos", "ref_audios", "refmods"):
+            for key in ("ref_images", "ref_videos", "ref_audios", "refmods", "refpacks"):
                 settings[key] = copy.deepcopy(spec.get(key, []))
             settings["lock_source_audio"] = bool(spec.get("lock_source_audio", False))
+            settings["refpacks"] = []
             settings["refmod_qwen_vision"] = bool(spec.get("refmod_qwen_vision", False))
             settings["t2va_use_refmods"] = bool(spec.get("t2va_use_refmods", False))
             # No lingering standalone first/last frames or continuation
@@ -8349,6 +8552,13 @@ exit /b %RC%
             return False
 
     def generate(self):
+        from runtime.platos_key.config import donor_size, adapter_path, TOKENIZER_DIR, TOKENIZER_FILES
+        size = donor_size(self.text_encoder_model.path())
+        proc = getattr(self, "_plato_download_proc", None)
+        if proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
+            self._generation_notice("warning", "Plato's Key", "Wait for encoder preparation to finish, then generate."); return
+        if size and (not adapter_path(size).is_file() or any(not (TOKENIZER_DIR / n).is_file() for n in TOKENIZER_FILES)):
+            self._plato_existing_selected(self.text_encoder_model.path()); return
         prompt=self.prompt.toPlainText().strip()
         if not prompt: self._generation_notice("warning", "Prompt required","Enter a prompt before adding the job to the queue."); return
         if not PYTHON.is_file(): self._generation_notice("critical", "Environment missing",f"Missing {PYTHON}"); return
@@ -8418,7 +8628,18 @@ exit /b %RC%
                 args += ["--refmod-qwen-vision"]
             args += ["--t2va-refmods"]
         elif mode==2:
-            refs=self.ref_images.paths()+self.ref_videos.paths()+self.ref_audios.paths()+self.refmods.paths()
+            packs = self.refpacks.paths()
+            if packs:
+                try:
+                    from helpers.refpacks import plan
+                    if self.refmods.paths() or self.ref_videos.paths(): raise ValueError("Clear RefMods and raw videos before using RefPacks.")
+                    plan(packs, prompt, self.refpack_auto_outfit.isChecked(), self.refpack_raw.isChecked(), len(self.ref_images.paths()), 0, len(self.ref_audios.paths()))
+                except Exception as exc:
+                    self._generation_notice("warning", "Invalid RefPacks", str(exc)); return
+                for pack in packs: args += ["--refpack", pack]
+                if self.refpack_raw.isChecked(): args += ["--refpack-raw"]
+                if not self.refpack_auto_outfit.isChecked(): args += ["--refpack-no-auto-outfit"]
+            refs=packs+self.ref_images.paths()+self.ref_videos.paths()+self.ref_audios.paths()+self.refmods.paths()
             if self.refmods.paths() and (self.ref_images.paths() or self.ref_videos.paths() or self.ref_audios.paths()):
                 self._generation_notice("warning", "RefMod test mode", "For the first experimental RefMod integration, clear ordinary image/video/audio references. Mixing them changes Qwen reference numbering and is not validated yet.")
                 return
@@ -8841,6 +9062,7 @@ exit /b %RC%
                 temp["frames"] = resolved_frames
                 temp["experimental_long_duration"] = bool(resolved_frames > NORMAL_FRAME_MAX)
         try:
+            temp["refpacks"] = []  # Telegram does not yet select RefPacks
             self.apply_settings(temp)
             self.generate()
             job = next((j for j in reversed(self.queue_jobs) if str(j.get("id")) not in before_ids), None)
@@ -8862,6 +9084,9 @@ exit /b %RC%
 
     def closeEvent(self, e):
         self._closing = True
+        pack_proc = getattr(self, "_refpack_creation", None)
+        if pack_proc is not None and pack_proc.state() != QProcess.ProcessState.NotRunning:
+            pack_proc.kill(); pack_proc.waitForFinished(1500)
         if getattr(self, "dreamverse_widget", None) is not None:
             self.dreamverse_widget.stop()
         if hasattr(self, "_codex_timer"):

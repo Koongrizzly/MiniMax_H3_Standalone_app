@@ -728,6 +728,9 @@ class MusicProject:
     whisper_timing_enabled: bool = True
     visible_lyric_subtitles: bool = False
     job_seed: int = -1
+    random_seed_per_clip: bool = False
+    use_generation_refpacks: bool = False
+    use_generation_refmods: bool = False
     steps: int = 15
     cfg: float = 1.0
     shift: float = 12.0
@@ -1189,6 +1192,20 @@ def _choose_next_lyric_boundary(
     return hard_limit
 
 
+def _assign_random_clip_seeds(shots: Sequence[MusicShot]) -> None:
+    """Assign distinct seeds to unset shots without changing saved/manual seeds."""
+    used = {shot.seed for shot in shots if shot.seed >= 0}
+    rng = random.SystemRandom()
+    for shot in shots:
+        if shot.seed >= 0:
+            continue
+        seed = rng.randint(1, 99_000_000)
+        while seed in used:
+            seed = rng.randint(1, 99_000_000)
+        shot.seed = seed
+        used.add(seed)
+
+
 def build_shot_plan(project: MusicProject) -> List[MusicShot]:
     duration = float(project.analysis.duration or probe_duration(project.audio_path))
     if duration <= 0.05:
@@ -1270,10 +1287,14 @@ def build_shot_plan(project: MusicProject) -> List[MusicShot]:
                 internal_cuts=internal,
             )
         )
+    if project.random_seed_per_clip:
+        _assign_random_clip_seeds(shots)
     return shots
 
 
 def _selected_refs_for_shot(project: MusicProject, shot: MusicShot) -> List[ReferenceAsset]:
+    if _generation_reference_mode(project):
+        return []
     by_name = {r.name: r for r in project.references if r.enabled and Path(r.path).is_file()}
     names = _limit_character_reference_names(project, [name for name in shot.reference_names if name in by_name], list(by_name.values()))
     return [by_name[name] for name in names if name in by_name][:9]
@@ -1566,7 +1587,15 @@ def build_h3_reference_prompt(project: MusicProject, shot: MusicShot, selected_r
 
 
 def build_default_prompt(project: MusicProject, shot: MusicShot) -> str:
-    return build_h3_reference_prompt(project, shot, _selected_refs_for_shot(project, shot))
+    prompt = build_h3_reference_prompt(project, shot, _selected_refs_for_shot(project, shot))
+    if _generation_reference_mode(project):
+        try:
+            mode, paths, _ = _selected_generation_assets(project)
+            prompt = _apply_generation_cast_direction(project, shot, prompt, mode, paths)
+        except (ValueError, OSError, KeyError):
+            # Queue validation reports missing or invalid selections explicitly.
+            pass
+    return prompt
 
 
 def _migrate_saved_creative_pool_prompt(project: MusicProject, shot: MusicShot, saved_prompt: str) -> str:
@@ -1612,7 +1641,7 @@ def _apply_duplicate_avoidance(project: MusicProject, prompt: str) -> str:
     Applies to saved Director prompts as well as newly built prompts. Preserve
     manually edited lines that do not contain reference subject markers.
     """
-    if not bool(getattr(project, "help_avoid_duplicates", False)):
+    if _generation_reference_mode(project) or not bool(getattr(project, "help_avoid_duplicates", False)):
         return prompt
     lines = prompt.split("\n")
     in_scene = False
@@ -1817,6 +1846,8 @@ def auto_assign_references(project: MusicProject, shot: MusicShot) -> List[str]:
     Unlimited random mode may contain any number of source Character refs, but an
     individual MiniMax Ref2VA shot still receives at most nine total references.
     """
+    if _generation_reference_mode(project):
+        return []
     unlimited_pool = bool(getattr(project, "randomize_reference_characters", False) and getattr(project, "unlimited_random_references", False))
     source_refs = project.references if unlimited_pool else project.references[:9]
     enabled = [r for r in source_refs if r.enabled and Path(r.path).is_file()]
@@ -2310,6 +2341,172 @@ def _effective_generation_settings(project: MusicProject) -> Dict[str, Any]:
     return cfg
 
 
+def _generation_reference_mode(project: MusicProject) -> str:
+    if getattr(project, "use_generation_refpacks", False):
+        return "refpacks"
+    if getattr(project, "use_generation_refmods", False):
+        return "refmods"
+    return ""
+
+
+def _selected_generation_assets(project: MusicProject):
+    mode = _generation_reference_mode(project)
+    cfg = _effective_generation_settings(project)
+    if not mode:
+        return mode, [], 0
+    paths = [str(p) for p in (cfg.get(mode) or []) if str(p).strip()]
+    if not paths:
+        raise ValueError(f"Create/select {'RefPacks' if mode == 'refpacks' else 'RefMods'} in the main GrizzlyMax Generation tab first.")
+    for path in paths:
+        if not Path(path).is_file():
+            raise ValueError(f"Selected reference is missing: {path}")
+    if mode == "refpacks":
+        try:
+            from helpers.refpacks import plan
+        except ModuleNotFoundError:
+            from refpacks import plan
+        _, _, counts = plan(paths, "", bool(cfg.get("refpack_auto_outfit", True)), False, 0, 0, 1)
+        return mode, paths, counts["audio"]
+    if len(paths) > 8:
+        raise ValueError("Select no more than 8 RefMods.")
+    voice_count = 0
+    for path in paths:
+        p = Path(path)
+        if p.suffix.lower() != ".safetensors":
+            raise ValueError(f"Invalid RefMod: {path}")
+        with p.open("rb") as f:
+            size = int.from_bytes(f.read(8), "little")
+            if not 0 < size <= 16 * 1024 * 1024:
+                raise ValueError(f"Invalid RefMod header: {path}")
+            meta = json.loads(f.read(size)).get("__metadata__", {})
+        raw = meta.get("refmod_meta") or meta.get("audio_refmod_meta")
+        if raw:
+            info = json.loads(raw)
+        elif p.with_suffix(".json").is_file():
+            info = json.loads(p.with_suffix(".json").read_text(encoding="utf-8"))
+        else:
+            raise ValueError(f"Missing RefMod metadata: {path}")
+        if info.get("kind") not in ("image", "video", "audio"):
+            raise ValueError(f"Unsupported RefMod kind: {path}")
+        voice_count += int(info.get("kind") == "audio")
+    if voice_count + 1 > 3:
+        raise ValueError("At most two audio RefMods can accompany the locked song.")
+    return mode, paths, voice_count
+
+
+def _apply_generation_cast_direction(project, shot, prompt, mode, paths):
+    """Bind the whole cast to scene action; vary focus, not loaded references."""
+    subjects, extras = [], []
+    if mode == "refpacks":
+        try:
+            from helpers.refpacks import plan
+        except ModuleNotFoundError:
+            from refpacks import plan
+        mapping, _, _ = plan(paths, "", False, False, 0, 0, 1)
+        for path, meta, entries, label, markers in mapping:
+            role = meta["role"]
+            if role == "Character":
+                subjects.append(f"<{label}>")
+            elif role == "Location":
+                extras.append(f"Stage the scene inside {label}; preserve its environment and layout.")
+            elif role == "Motion":
+                extras.append(f"Use {label} for the requested movement, not its original identity or background.")
+            elif role == "Item":
+                extras.append(f"Integrate {label} as a physical object when appropriate to the scene.")
+    elif mode == "refmods":
+        for path in paths:
+            p = Path(path)
+            with p.open("rb") as f:
+                size = int.from_bytes(f.read(8), "little")
+                meta = json.loads(f.read(size)).get("__metadata__", {})
+            raw = meta.get("refmod_meta") or meta.get("audio_refmod_meta")
+            info = json.loads(raw) if raw else json.loads(p.with_suffix(".json").read_text(encoding="utf-8"))
+            if info.get("kind") in ("image", "video"):
+                # The worker numbers visual mods independently of audio mods.
+                name = re.sub(r"[<>\[\]\r\n]", " ", str(info.get("name") or p.stem)).strip()
+                subjects.append(f"<Subject {len(subjects)+1}> ({name})")
+    # Remove only our generated lines so rebuilding/queueing is idempotent.
+    prompt = re.sub(r"(?m)^Cast direction \(automatic\):[^\n]*\n?", "", prompt)
+    header = re.search(r"(?im)^\[SCENE DESCRIPTION\][ \t]*$", prompt)
+    if not header:
+        return prompt
+    end = re.search(r"(?m)^\[[^\n]+\][ \t]*$", prompt[header.end():])
+    scene = prompt[header.end():header.end()+end.start()] if end else prompt[header.end():]
+    lines = []
+    if subjects and not re.search(r"(?i)<?\bSubject\s+\d+\b>?", scene):
+        cast = ", ".join(subjects)
+        action = "perform the requested dance action together" if _shot_needs_dance_action(project, shot) else "take part in the requested scene action in their appropriate roles"
+        lines.append(f"{cast} are all present in the same scene and {action}. Preserve each distinct identity and appearance; integrate them into the described setting instead of reproducing character reference backgrounds.")
+        camera = re.search(r"(?im)^Camera choreography:\s*(.*)$", scene)
+        if len(subjects)>1 and not (camera and re.search(r"(?i)\b(wide|establishing|aerial|overhead|group shot)\b", camera.group(1))):
+            seed = f"{getattr(project, 'project_id', '')}:{getattr(shot, 'seed', -1)}:{shot.index}"
+            focus = random.Random(seed).choice(subjects)
+            lines.append(f"Give {focus} the main camera emphasis while the remaining cast continues the scene nearby; do not remove them from the setting. Respect the requested framing and camera movement.")
+    lines.extend(extras)
+    if lines:
+        prompt = prompt[:header.end()] + "\n" + "\n".join("Cast direction (automatic): " + line for line in lines) + prompt[header.end():]
+    return prompt
+
+
+def _music_reference_payload(project: MusicProject, prompt: str, selected, shot=None):
+    mode, paths, audio_offset = _selected_generation_assets(project)
+    if not mode:
+        return prompt, [arg for ref in selected for arg in ("--ref-image", ref.path)]
+    # Old image-mode Director prompts must not silently address different people.
+    # New pack/mod plans have empty image and subject sections by design.
+    pattern = r"(?im)^\[(?:REFERENCE IMAGES|REFERENCES|SUBJECTS)\][ \t]*\n(.*?)(?=^\[[^\n]+\][ \t]*$|\Z)"
+    pattern = pattern.replace("(.*?)", r"([\s\S]*?)")
+    subject_descriptions = {}
+    for block in re.finditer(pattern, prompt):
+        content = block.group(1).strip()
+        if not content:
+            continue
+        if mode != "refpacks" or not block.group(0).upper().startswith("[SUBJECTS]"):
+            raise ValueError("Existing reference definitions cannot be used in this reference mode.")
+        for line in content.splitlines():
+            if not line.strip():
+                continue
+            match = re.fullmatch(r"<Subject ([1-9]\d*)>:[ \t]*(\S.*)", line.strip())
+            if not match or re.search(r"<(?:Picture|Video|Audio|Subject)\s+\d+>", match.group(2), re.I):
+                raise ValueError("RefPack subject descriptions must use '<Subject N>: description' without media-slot references.")
+            number = int(match.group(1))
+            if number in subject_descriptions:
+                raise ValueError(f"Duplicate description for Subject {number}.")
+            subject_descriptions[number] = match.group(2)
+    prompt = re.sub(pattern, "", prompt).strip()
+    if shot is not None:
+        prompt = _apply_generation_cast_direction(project, shot, prompt, mode, paths)
+        prompt = prompt.replace("Cast direction (automatic): ", "")
+    # Music Creator's Audio 1 always means the locked song, even if packs/voice mods precede it.
+    prompt = re.sub(r"(?i)<?\bAudio\s+1\b>?", f"<Audio {audio_offset + 1}>", prompt)
+    cfg = _effective_generation_settings(project)
+    if mode == "refmods":
+        args = [arg for path in paths for arg in ("--refmod", path)]
+        if cfg.get("refmod_qwen_vision", False):
+            args.append("--refmod-qwen-vision")
+        return prompt, args
+    try:
+        from helpers.refpacks import plan
+    except ModuleNotFoundError:
+        from refpacks import plan
+    # Keep Music Creator's style, scene and soundscape blocks intact rather than
+    # nesting a complete structured prompt inside the compiler's scene block.
+    _, compiled, _ = plan(paths, prompt, bool(cfg.get("refpack_auto_outfit", True)), False, 0, 0, 1)
+    for number, description in subject_descriptions.items():
+        subject_pattern = rf"(?m)^<Subject {number}> is the character shown in ([^\n]+?)\. Preserve identity and facial features\.$"
+        def describe_subject(match):
+            return f"<Subject {number}>: {description} Reference identity: {match.group(1)}."
+        compiled, replaced = re.subn(subject_pattern, describe_subject, compiled)
+        if replaced != 1:
+            raise ValueError(f"Description refers to missing RefPack Subject {number}.")
+    prefix, separator, body = compiled.partition("[SCENE DESCRIPTION]\n")
+    if separator and re.search(r"(?im)^\[SCENE DESCRIPTION\]", body):
+        compiled = prefix + body
+    # Already compiled and validated; prevent the worker compiling it a second time.
+    plan(paths, compiled, False, True, 0, 0, 1)
+    return compiled, [arg for path in paths for arg in ("--refpack", path)] + ["--refpack-raw"]
+
+
 def _append_main_gui_generation_args(args: List[str], project: MusicProject) -> Dict[str, Any]:
     """Append model/runtime switches from the authoritative main MiniMax settings."""
     cfg = _effective_generation_settings(project)
@@ -2419,7 +2616,9 @@ def _generation_task(progress, project: MusicProject, shot_indices: List[int]) -
         if used_retry_name:
             progress(f"Shot {shot.index}: recreation uses a new output file {out_path.name}; the existing clip is left untouched.")
         shot.output_path = str(out_path)
-        if bool(getattr(project, "randomize_reference_characters", False)):
+        if _generation_reference_mode(project):
+            selected_names = []
+        elif bool(getattr(project, "randomize_reference_characters", False)):
             # Randomized projects must resolve references for this exact shot at run
             # time. Do not let an older/stale Director assignment pin the first ref.
             selected_names = [n for n in auto_assign_references(project, shot) if n in refs_by_name]
@@ -2431,12 +2630,15 @@ def _generation_task(progress, project: MusicProject, shot_indices: List[int]) -
             # project references exist. Re-run the same conservative router at generation
             # time so a selected project reference image is never silently dropped.
             selected_names = [n for n in auto_assign_references(project, shot) if n in refs_by_name]
-        if not selected_names and refs_by_name:
+        if not selected_names and refs_by_name and not _generation_reference_mode(project):
             # Last-resort safety: Ref2VA music shots should not silently ignore all images.
             selected_names = [next(iter(refs_by_name))]
         selected_names = _limit_character_reference_names(project, selected_names, list(refs_by_name.values()))
         selected = [refs_by_name[n] for n in selected_names[:9]]
+        if _generation_reference_mode(project):
+            selected = []
         generation_prompt = build_generation_prompt(project, shot, selected)
+        generation_prompt, reference_args = _music_reference_payload(project, generation_prompt, selected, shot)
         shot.generation_prompt = generation_prompt
         (raw_dir / f"shot_{shot.index:03d}_prompt.txt").write_text(generation_prompt, encoding="utf-8")
         gen_cfg = _effective_generation_settings(project)
@@ -2456,8 +2658,7 @@ def _generation_task(progress, project: MusicProject, shot_indices: List[int]) -
             "--output", str(out_path),
         ]
         _append_main_gui_generation_args(cmd, project)
-        for ref in selected:
-            cmd += ["--ref-image", ref.path]
+        cmd += reference_args
         # Ref2VA only requires at least one reference. The song chunk already fills that requirement.
         stamp = time.strftime("%Y%m%d_%H%M%S")
         log_path = logs_dir / f"minimax_music_clip_{stamp}_shot{shot.index:03d}.log"
@@ -2809,6 +3010,15 @@ class MiniMaxMusicClipWidget(QWidget):
         form.addRow("Project output:", row2)
         self.edit_title = QLineEdit(audio_box)
         form.addRow("Project title:", self.edit_title)
+        self.check_random_seed_per_clip = QCheckBox("Random seed for every clip", audio_box)
+        self.check_random_seed_per_clip.setToolTip(
+            "Assign each newly planned clip a unique random seed from 1 to 99,000,000. "
+            "Seeds are saved and reused for retries; edit them in Generate / Review. "
+            "Turning this on or off does not overwrite existing assigned seeds. "
+            "Create a new shot plan to apply the mode to all clips."
+        )
+        form.addRow("", self.check_random_seed_per_clip)
+        self.check_random_seed_per_clip.toggled.connect(self._random_seed_mode_changed)
         lay.addWidget(audio_box)
 
         brief = QGroupBox("Creative brief", body)
@@ -2852,6 +3062,17 @@ class MiniMaxMusicClipWidget(QWidget):
             body,
         )
         info.setWordWrap(True); lay.addWidget(info)
+        mode_row = QHBoxLayout()
+        self.check_use_refpacks = QCheckBox("Use RefPacks", body)
+        self.check_use_refmods = QCheckBox("Use RefMods", body)
+        mode_row.addWidget(self.check_use_refpacks)
+        mode_row.addWidget(self.check_use_refmods)
+        mode_row.addStretch(1)
+        lay.addLayout(mode_row)
+        self.generation_reference_hint = QLabel("", body)
+        self.generation_reference_hint.setWordWrap(True)
+        self.generation_reference_hint.hide()
+        lay.addWidget(self.generation_reference_hint)
         ref_toggle_row = QHBoxLayout()
         self.check_fixed_cast_prompt = QCheckBox("Fixed cast", body)
         self.check_fixed_cast_prompt.setToolTip("Keep selected characters and their roles consistent across clips, using clear scene and camera instructions. Randomized reference mode uses its own behavior.")
@@ -2922,6 +3143,33 @@ class MiniMaxMusicClipWidget(QWidget):
         self.btn_remove_ref.clicked.connect(self._remove_reference)
         self.btn_select_all_refs.clicked.connect(self._select_all_references)
         self.btn_clear_refs.clicked.connect(self._clear_reference_list)
+        self.check_use_refpacks.toggled.connect(lambda checked: self._generation_reference_mode_changed("refpacks", checked))
+        self.check_use_refmods.toggled.connect(lambda checked: self._generation_reference_mode_changed("refmods", checked))
+        self._update_generation_reference_controls()
+
+    def _generation_reference_mode_changed(self, mode, checked):
+        if checked:
+            other = self.check_use_refmods if mode == "refpacks" else self.check_use_refpacks
+            other.blockSignals(True)
+            other.setChecked(False)
+            other.blockSignals(False)
+        self.project.use_generation_refpacks = self.check_use_refpacks.isChecked()
+        self.project.use_generation_refmods = self.check_use_refmods.isChecked()
+        self._update_generation_reference_controls()
+
+    def _update_generation_reference_controls(self):
+        packs = self.check_use_refpacks.isChecked()
+        mods = self.check_use_refmods.isChecked()
+        active = packs or mods
+        name = "refpack" if packs else "refmod"
+        self.generation_reference_hint.setText(f"Create/select {name} in the main GrizzlyMax 'Generation' tab to use {name}(s).")
+        self.generation_reference_hint.setVisible(active)
+        for widget in (self.refs_table, self.btn_add_ref, self.btn_add_ref_folder,
+                       self.btn_remove_ref, self.btn_select_all_refs, self.btn_clear_refs,
+                       self.check_randomize_ref_characters, self.check_single_character_ref,
+                       self.check_unlimited_random_refs):
+            widget.setEnabled(not active)
+
 
     def _build_analysis_tab(self) -> None:
         outer, body, lay = self._scrollable_tab_body(self.page_analysis)
@@ -3189,6 +3437,7 @@ class MiniMaxMusicClipWidget(QWidget):
         self.project.audio_path = self.edit_audio.text().strip()
         self.project.output_dir = self.edit_output.text().strip() or str(OUTPUT_ROOT)
         self.project.title = self.edit_title.text().strip()
+        self.project.random_seed_per_clip = self.check_random_seed_per_clip.isChecked()
         self.project.main_idea = self.edit_idea.toPlainText().strip()
         self.project.style_theme = self.edit_style.text().strip()
         self.project.characters_subjects = self.edit_subjects.toPlainText().strip()
@@ -3206,6 +3455,8 @@ class MiniMaxMusicClipWidget(QWidget):
         # Generation/runtime options come from the main MiniMax GUI and are
         # snapshotted only when a generation job is actually prepared. This keeps
         # an old project's historical generation snapshot intact while merely reviewing it.
+        self.project.use_generation_refpacks = self.check_use_refpacks.isChecked()
+        self.project.use_generation_refmods = self.check_use_refmods.isChecked()
         self.project.fixed_cast_prompt_mode = bool(self.check_fixed_cast_prompt.isChecked())
         self.project.help_avoid_duplicates = bool(self.check_help_avoid_duplicates.isChecked())
         self.project.randomize_reference_characters = bool(self.check_randomize_ref_characters.isChecked())
@@ -3216,6 +3467,9 @@ class MiniMaxMusicClipWidget(QWidget):
     def _sync_ui_from_project(self) -> None:
         p = self.project
         self.edit_audio.setText(p.audio_path); self.edit_output.setText(p.output_dir or str(OUTPUT_ROOT)); self.edit_title.setText(p.title)
+        self.check_random_seed_per_clip.blockSignals(True)
+        self.check_random_seed_per_clip.setChecked(bool(p.random_seed_per_clip))
+        self.check_random_seed_per_clip.blockSignals(False)
         self.edit_idea.setPlainText(p.main_idea); self.edit_style.setText(p.style_theme); self.edit_subjects.setPlainText(p.characters_subjects); self.edit_world.setText(p.locations_world); self.edit_camera.setText(p.camera_choreography)
         self.spin_sensitivity.setValue(p.beat_sensitivity)
         self.check_whisper_timing.setChecked(bool(getattr(p, "whisper_timing_enabled", True)))
@@ -3225,6 +3479,13 @@ class MiniMaxMusicClipWidget(QWidget):
         nearest_idx = min(range(len(MUSIC_FRAME_GRID)), key=lambda i: abs(MUSIC_FRAME_GRID[i] - int(p.max_frames or MUSIC_FRAME_DEFAULT_MAX)))
         self.slider_frames.setValue(nearest_idx)
         self.spin_head.setValue(p.head_padding); self.spin_tail.setValue(p.tail_padding); self.spin_snap.setValue(p.phrase_snap_tolerance)
+        self.check_use_refpacks.blockSignals(True)
+        self.check_use_refmods.blockSignals(True)
+        self.check_use_refpacks.setChecked(bool(getattr(p, "use_generation_refpacks", False)))
+        self.check_use_refmods.setChecked(bool(getattr(p, "use_generation_refmods", False)) and not self.check_use_refpacks.isChecked())
+        self.check_use_refpacks.blockSignals(False)
+        self.check_use_refmods.blockSignals(False)
+        self._update_generation_reference_controls()
         self.check_fixed_cast_prompt.setChecked(bool(getattr(p, "fixed_cast_prompt_mode", False)))
         self.check_help_avoid_duplicates.setChecked(bool(getattr(p, "help_avoid_duplicates", False)))
         self.check_randomize_ref_characters.setChecked(bool(getattr(p, "randomize_reference_characters", False)))
@@ -3273,7 +3534,7 @@ class MiniMaxMusicClipWidget(QWidget):
                 previous_job_seed = int(getattr(self.project, "job_seed", -1))
             except Exception:
                 previous_job_seed = -1
-            if previous_job_seed >= 0:
+            if previous_job_seed >= 0 and not self.project.random_seed_per_clip:
                 box = QMessageBox(self)
                 box.setIcon(QMessageBox.Icon.Question)
                 box.setWindowTitle("Seed for new job")
@@ -3382,8 +3643,8 @@ class MiniMaxMusicClipWidget(QWidget):
         self.project = MusicProject(output_dir=str(OUTPUT_ROOT))
         for name in (
             "resolution", "aspect", "max_frames", "head_padding", "tail_padding",
-            "phrase_snap_tolerance", "beat_sensitivity", "whisper_timing_enabled", "visible_lyric_subtitles",
-            "randomize_reference_characters", "fixed_cast_prompt_mode", "help_avoid_duplicates", "unlimited_random_references", "single_character_reference_per_clip",
+            "phrase_snap_tolerance", "beat_sensitivity", "whisper_timing_enabled", "visible_lyric_subtitles", "random_seed_per_clip",
+            "use_generation_refpacks", "use_generation_refmods", "randomize_reference_characters", "fixed_cast_prompt_mode", "help_avoid_duplicates", "unlimited_random_references", "single_character_reference_per_clip",
         ):
             setattr(self.project, name, getattr(old, name))
         self._refresh_generation_settings_snapshot()
@@ -3872,6 +4133,7 @@ class MiniMaxMusicClipWidget(QWidget):
             for shot in self.project.shots:
                 shot.reference_names = auto_assign_references(self.project, shot); shot.prompt = build_default_prompt(self.project, shot)
             self._populate_shots(); self._populate_review(); self.status.setText(f"Created {len(self.project.shots)} MiniMax shots.")
+            self._write_autosave(force=True)
         except Exception as exc:
             QMessageBox.critical(self, "Planning failed", str(exc))
 
@@ -3941,6 +4203,10 @@ class MiniMaxMusicClipWidget(QWidget):
     def _selected_shot_prompt_changed(self) -> None:
         self._commit_selected_shot_prompt()
 
+    def _random_seed_mode_changed(self, checked: bool) -> None:
+        self.project.random_seed_per_clip = bool(checked)
+        self._update_job_seed_label()
+
     def _next_job_seed(self) -> int:
         return random.SystemRandom().randint(0, 2_147_483_647)
 
@@ -3955,6 +4221,11 @@ class MiniMaxMusicClipWidget(QWidget):
         return current
 
     def _prepare_generation_seeds(self, shot_indices: Sequence[int]) -> int:
+        if self.project.random_seed_per_clip:
+            # Also cover old projects, or a row manually reset to -1. Never reroll
+            # a saved seed when retrying, queuing, or regenerating an existing shot.
+            _assign_random_clip_seeds(self.project.shots)
+            return -1  # no shared job seed in this mode
         base_seed = self._ensure_job_seed()
         target_set = {int(x) for x in shot_indices}
         for shot in self.project.shots:
@@ -3981,7 +4252,8 @@ class MiniMaxMusicClipWidget(QWidget):
             self.review_table.blockSignals(True)
             item.setText(str(shot.seed))
             self.review_table.blockSignals(False)
-            QMessageBox.warning(self, "Invalid seed", "Seed must be an integer. Use -1 to follow the job seed.")
+            reset_hint = "assign a new random clip seed" if self.project.random_seed_per_clip else "follow the job seed"
+            QMessageBox.warning(self, "Invalid seed", f"Seed must be an integer. Use -1 to {reset_hint}.")
             return
         if value < -1:
             self.review_table.blockSignals(True)
@@ -3993,11 +4265,20 @@ class MiniMaxMusicClipWidget(QWidget):
         if value >= 0:
             self.status.setText(f"Shot {shot.index} seed override set to {value}.")
         else:
-            self.status.setText(f"Shot {shot.index} will follow the job seed.")
+            if self.project.random_seed_per_clip:
+                self.status.setText(f"Shot {shot.index} will receive a new random seed before generation.")
+            else:
+                self.status.setText(f"Shot {shot.index} will follow the job seed.")
         self._update_job_seed_label()
         self._write_autosave(force=True)
 
     def _update_job_seed_label(self) -> None:
+        if self.project.random_seed_per_clip:
+            self.label_job_seed.setText(
+                "Random seed for every clip: ON (1–99,000,000 for new shots). "
+                "Saved seeds are kept for retries. Enter -1 to assign a new random seed before generation."
+            )
+            return
         base = getattr(self.project, "job_seed", -1)
         if base is None or int(base) < 0:
             text = "Job seed: auto (first generation locks one random seed for the whole job). Edit a shot's Seed value below to override it for retries."
@@ -4148,18 +4429,23 @@ class MiniMaxMusicClipWidget(QWidget):
                 f"Shot {shot.index}: recreation uses a new output file {out_path.name} so the existing clip can stay open."
             )
         refs_by_name = {r.name: r for r in self.project.references if r.enabled and Path(r.path).is_file()}
-        if bool(getattr(self.project, "randomize_reference_characters", False)):
+        if _generation_reference_mode(self.project):
+            selected_names = []
+        elif bool(getattr(self.project, "randomize_reference_characters", False)):
             selected_names = [n for n in auto_assign_references(self.project, shot) if n in refs_by_name]
             shot.reference_names = list(selected_names)
         else:
             selected_names = [n for n in shot.reference_names if n in refs_by_name]
         if not selected_names:
             selected_names = [n for n in auto_assign_references(self.project, shot) if n in refs_by_name]
-        if not selected_names and refs_by_name:
+        if not selected_names and refs_by_name and not _generation_reference_mode(self.project):
             selected_names = [next(iter(refs_by_name))]
         selected_names = _limit_character_reference_names(self.project, selected_names, list(refs_by_name.values()))
         selected = [refs_by_name[n] for n in selected_names[:9]]
+        if _generation_reference_mode(self.project):
+            selected = []
         generation_prompt = build_generation_prompt(self.project, shot, selected)
+        generation_prompt, reference_args = _music_reference_payload(self.project, generation_prompt, selected, shot)
         shot.generation_prompt = generation_prompt
 
         # Persist the exact text handed to MiniMax for audit/debugging. This makes it
@@ -4185,8 +4471,7 @@ class MiniMaxMusicClipWidget(QWidget):
             "--output", str(out_path),
         ]
         _append_main_gui_generation_args(args, self.project)
-        for ref in selected:
-            args += ["--ref-image", ref.path]
+        args += reference_args
         shot.output_path = str(out_path)
         shot.status = "Queued"
         return {
@@ -4213,6 +4498,7 @@ class MiniMaxMusicClipWidget(QWidget):
         by_index = {s.index: s for s in self.project.shots}
         queued = 0
         try:
+            _selected_generation_assets(self.project)
             for index in indices:
                 shot = by_index.get(int(index))
                 if shot is None:
@@ -4288,11 +4574,18 @@ class MiniMaxMusicClipWidget(QWidget):
         self.btn_stop_generation.setEnabled(True)
         self._pull_ui()
         self._refresh_generation_settings_snapshot()
+        try:
+            _selected_generation_assets(self.project)
+        except Exception as exc:
+            self.btn_stop_generation.setEnabled(False)
+            QMessageBox.warning(self, "Reference selection", str(exc))
+            return
         self._ensure_project_output_folder(reset_generated_state=True)
         base_seed = self._prepare_generation_seeds(indices)
         selected_index = indices[0] if len(indices) == 1 else None
         self._populate_review(select_index=selected_index)
-        self._set_busy(f"Starting MiniMax Ref2VA generation... job seed {base_seed}")
+        seed_description = "individual clip seeds" if self.project.random_seed_per_clip else f"job seed {base_seed}"
+        self._set_busy(f"Starting MiniMax Ref2VA generation... {seed_description}")
         self._write_autosave(force=True)
         self._run_worker(_generation_task, self._generation_done, self.project, indices)
 
@@ -4435,6 +4728,9 @@ class MiniMaxMusicClipWidget(QWidget):
                 self.project.head_padding = float(data.get("head_padding", self.project.head_padding))
                 self.project.tail_padding = float(data.get("tail_padding", self.project.tail_padding))
                 self.project.phrase_snap_tolerance = float(data.get("phrase_snap_tolerance", self.project.phrase_snap_tolerance))
+                self.project.random_seed_per_clip = bool(data.get("random_seed_per_clip", self.project.random_seed_per_clip))
+                self.project.use_generation_refpacks = bool(data.get("use_generation_refpacks", False))
+                self.project.use_generation_refmods = bool(data.get("use_generation_refmods", False)) and not self.project.use_generation_refpacks
                 self.project.randomize_reference_characters = bool(data.get("randomize_reference_characters", self.project.randomize_reference_characters))
                 self.project.help_avoid_duplicates = bool(data.get("help_avoid_duplicates", self.project.help_avoid_duplicates))
                 self.project.unlimited_random_references = bool(data.get("unlimited_random_references", self.project.unlimited_random_references))
@@ -4454,6 +4750,9 @@ class MiniMaxMusicClipWidget(QWidget):
                 "head_padding": self.project.head_padding,
                 "tail_padding": self.project.tail_padding,
                 "phrase_snap_tolerance": self.project.phrase_snap_tolerance,
+                "random_seed_per_clip": self.project.random_seed_per_clip,
+                "use_generation_refpacks": self.project.use_generation_refpacks,
+                "use_generation_refmods": self.project.use_generation_refmods,
                 "randomize_reference_characters": self.project.randomize_reference_characters,
                 "help_avoid_duplicates": self.project.help_avoid_duplicates,
                 "unlimited_random_references": self.project.unlimited_random_references,

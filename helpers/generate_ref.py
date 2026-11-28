@@ -97,6 +97,7 @@ def main():
     ap.add_argument("--prompt", required=True); ap.add_argument("--width", type=int, default=832); ap.add_argument("--height", type=int, default=480)
     ap.add_argument("--frames", type=int, default=362); ap.add_argument("--experimental-long-duration", action="store_true", help="Allow H3 native-grid research durations beyond the normal 719-frame range, up to 2385 frames"); ap.add_argument("--steps", type=int, default=15); ap.add_argument("--cfg", type=float, default=1.0); ap.add_argument("--seed", type=int, default=-1)
     ap.add_argument("--shift", type=float, default=12.0); ap.add_argument("--audio-shift", type=float, default=3.0); ap.add_argument("--sampler", default="euler"); ap.add_argument("--scheduler", default="beta")
+    ap.add_argument("--refpack", action="append", default=[]); ap.add_argument("--refpack-raw", action="store_true"); ap.add_argument("--refpack-no-auto-outfit", action="store_true")
     ap.add_argument("--refmod-qwen-vision", action="store_true", help="Enable Qwen3-VL visual reconstruction from selected RefMods")
     ap.add_argument("--t2va-refmods", action="store_true", help="Text-prompt generation using saved RefMods through the proven Ref2VA conditioning worker (experimental)")
     ap.add_argument("--ref-image-size", choices=["match", "max"], default="match"); ap.add_argument("--ref-image", action="append", default=[]); ap.add_argument("--refmod", action="append", default=[], help="H3 RefMod safetensors (experimental)"); ap.add_argument("--ref-video", action="append", default=[]); ap.add_argument("--ref-audio", action="append", default=[]); ap.add_argument("--ref-audio-subject", action="append", type=int, default=[], help="Optional H3 Subject number (1-9) for each standalone --ref-audio; 0 keeps it generic."); ap.add_argument("--lock-source-audio-index", type=int, default=0, help="1-based standalone ref-audio slot to lock as the target H3 audio and mux unchanged to the result"); ap.add_argument("--save-generated-audio-original", default="", help="Also save MP4 with MiniMax decoded audio to this path before muxing source audio (Music Clip Creator)"); ap.add_argument("--output")
@@ -166,6 +167,11 @@ def main():
         mode_name = "experimental long-duration" if ns.experimental_long_duration else "normal"
         print(f"ERROR: maximum allowed requested frame count in {mode_name} mode is {max_frames} ({max_frames / 24.0:.3f} seconds at 24 FPS)"); return 2
     if ns.width % 32 or ns.height % 32: print("ERROR: width and height must be valid preset values divisible by 32"); return 2
+    if ns.refpack:
+        from helpers.refpacks import plan
+        if ns.refmod or ns.ref_video or ns.t2va_refmods: raise ValueError("RefPacks cannot yet mix with RefMods or raw videos")
+        _, _, pack_counts = plan(ns.refpack, ns.prompt, not ns.refpack_no_auto_outfit, ns.refpack_raw, len(ns.ref_image), 0, len(ns.ref_audio))
+    else: pack_counts = {"image":0,"video":0,"audio":0}
     if ns.t2va_refmods:
         if not ns.refmod:
             print("ERROR: T2VA RefMod test requires at least one saved --refmod", flush=True)
@@ -174,7 +180,7 @@ def main():
             print("ERROR: T2VA RefMod test accepts saved RefMods only (no raw reference files)", flush=True)
             return 2
         print("[REFMOD-T2VA] Experimental text-prompt + saved-RefMod generation using Ref2VA conditioning backend.", flush=True)
-    elif not (ns.ref_image or ns.ref_video or ns.ref_audio or ns.refmod):
+    elif not (ns.ref_image or ns.ref_video or ns.ref_audio or ns.refmod or ns.refpack):
         print("ERROR: Ref2VA needs at least one reference", flush=True)
         return 2
 
@@ -245,15 +251,18 @@ def main():
         from runtime.vram_auto import decide_vram_stages, print_vram_stage_decisions
         # Ref2VA encodes one reference at a time; reference videos can span up to
         # the requested generation frame count and dominate this stage's transient.
-        reference_frames = ns.frames if ns.ref_video else 1
+        reference_frames = ns.frames if (ns.ref_video or pack_counts["video"]) else 1
         stage_plan = decide_vram_stages(
             ns.width, ns.height, ns.frames, "ref2va",
             text_encoder_path=te, video_vae_path=vv, audio_vae_path=av,
-            reference_needed=True, reference_frames=reference_frames,
-            reference_audio=bool(ns.ref_audio or ns.ref_video),
-            ref_image_count=len(ns.ref_image),
-            ref_video_count=len(ns.ref_video),
-            ref_audio_count=len(ns.ref_audio),
+            # Packs contain VAE latents; load_into never re-encodes their pixels.
+            # Keep normal reference admission for raw inputs and RefMods.
+            reference_needed=bool(ns.ref_image or ns.ref_video or ns.ref_audio or ns.refmod),
+            reference_frames=reference_frames,
+            reference_audio=bool(ns.ref_audio or ns.ref_video or pack_counts["audio"]),
+            ref_image_count=len(ns.ref_image)+pack_counts["image"],
+            ref_video_count=len(ns.ref_video)+pack_counts["video"],
+            ref_audio_count=len(ns.ref_audio)+pack_counts["audio"],
             ref_image_size=ns.ref_image_size,
             diffusion_model_path=ref,
         )
@@ -323,6 +332,9 @@ def main():
         if ns.extended_logging: cmd += ["--extended-logging"]
         if ns.refmod_qwen_vision: cmd += ["--refmod-qwen-vision"]
         if ns.t2va_refmods: cmd += ["--t2va-refmods"]
+        for p in ns.refpack: cmd += ["--refpack", str(Path(p).resolve())]
+        if ns.refpack_raw: cmd += ["--refpack-raw"]
+        if ns.refpack_no_auto_outfit: cmd += ["--refpack-no-auto-outfit"]
         for p in ns.refmod[:8]: cmd += ["--refmod", str(Path(p).resolve())]
         for p in ns.ref_image[:9]: cmd += ["--ref-image", str(Path(p).resolve())]
         for p in ns.ref_video[:3]: cmd += ["--ref-video", str(Path(p).resolve())]
