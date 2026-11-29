@@ -5,7 +5,7 @@ Keep application installs isolated; models are discovered rather than forcibly m
 from __future__ import annotations
 import json
 import subprocess
-from runtime.ffmpeg_tools import bundle_current, nvenc_status_text, tools_ready
+from runtime.ffmpeg_tools import bundle_current, tools_ready
 from pathlib import Path
 from helpers.shared_whisper import shared_python, ct2_medium, cpp_medium
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
@@ -107,15 +107,15 @@ def media_state(owner=None):
     llama = prompt_llama_runner()
     whisper_shared_ok = cpp_ok or music_ok
     return [
-        dict(key='h3_image', title='MiniMax H3 Image', ok=image_ready(owner), action='Install / configure', note='Image engine, diffusion, text encoder and Image VAE'),
-        dict(key='grizzly', title='GrizzlyMax environment', ok=(ROOT/'environments/.minimax_h3_int4/python.exe').is_file() or (ROOT/'environments/.minimax_h3_int4/Scripts/python.exe').is_file(), action='Install', note='GrizzlyMax root install.bat; existing models are preserved'),
-        dict(key='ffmpeg', title='FFmpeg bundle', ok=ff_ok, action='Download', note='Local tools in presets/bin. '+nvenc_status_text()),
-        dict(key='shared_cpp_whisper', title='Shared Whisper.cpp — Prompt Builder + Music Clip Creator', ok=whisper_shared_ok, action='Install', note='One shared whisper-cli.exe install for both tools; supports GGML/GGUF-compatible models and uses the existing Music Clip Creator whisper.cpp runtime when available'),
-        dict(key='prompt_llama', title='Prompt Builder — llama.cpp GGUF backend', ok=bool(llama), action='Install', note='Optional local GGUF backend. Uses Prompt Builder CUDA llama.cpp bundle under presets/bin/llama or your selected llama-server.exe; GGUF model is chosen in Prompt Builder'),
-        dict(key='beat', title='BeatSyncFX environment', ok=bool(beat_env and (BEAT/'helpers/gui.py').is_file()), action='Install', note='Separate portable BeatSyncFX environment; does not modify GrizzlyMax Python'),
-        dict(key='beat_whisper', title='Shared Faster-Whisper Medium', ok=beat_medium and bool(shared_python()), action='Install Medium', note='Shared GrizzlyMax environments/.whisper and models/whisper; BeatSyncFX uses this when embedded'),
-        dict(key='nvidia_vsr', title='NVIDIA VSR (Maxine)', ok=nvidia_vsr_ready(), action='Install', note='Existing NVIDIA VSR Python sample and isolated maxine_vfx environment. Proprietary NVIDIA SDK/model assets may still be required.'),
-        dict(key='relayvsr', title='RelayVSR (native ComfyUI INT8)', ok=relayvsr_ready(), action='Install', note='Isolated native ComfyUI backend and Comfy-Org INT8 ConvRot checkpoints. Installed models: '+(', '.join('X'+str(x) for x in relayvsr_installed_scales()) or 'none')+'. X4 INT8 supports X1, X2, X3 and X4 output; native X2 model not needed.'),
+        dict(key='h3_image', title='MiniMax H3 Image', ok=image_ready(owner), action='Install / configure', note='Engine and models'),
+        dict(key='grizzly', title='GrizzlyMax environment', ok=(ROOT/'environments/.minimax_h3_int4/python.exe').is_file() or (ROOT/'environments/.minimax_h3_int4/Scripts/python.exe').is_file(), action='Install', note='Portable Python environment'),
+        dict(key='ffmpeg', title='FFmpeg bundle', ok=ff_ok, action='Download', note=('Installed to presets/bin/' if ff_ok else 'Not installed or needs updating in presets/bin/')),
+        dict(key='shared_cpp_whisper', title='Shared Whisper.cpp — Prompt Builder + Music Clip Creator', ok=whisper_shared_ok, action='Install', note='Shared speech recognition'),
+        dict(key='prompt_llama', title='Prompt Builder — llama.cpp GGUF backend', ok=bool(llama), action='Install', note='Optional local GGUF backend'),
+        dict(key='beat', title='BeatSyncFX environment', ok=bool(beat_env and (BEAT/'helpers/gui.py').is_file()), action='Install', note='Portable Python environment'),
+        dict(key='beat_whisper', title='Shared Faster-Whisper Medium', ok=beat_medium and bool(shared_python()), action='Install Medium', note='Shared Medium model'),
+        dict(key='nvidia_vsr', title='NVIDIA VSR (Maxine)', ok=nvidia_vsr_ready(), action='Install', note='NVIDIA SDK assets may be required'),
+        dict(key='relayvsr', title='RelayVSR (native ComfyUI INT8)', ok=relayvsr_ready(), action='Install', note='Installed models: '+(', '.join('X'+str(x) for x in relayvsr_installed_scales()) or 'none')),
     ]
 
 def _cmd_for(key, action=None):
@@ -236,7 +236,7 @@ class PreflightDialog(QDialog):
         self.resize(780, 600)
         self.setMinimumWidth(600)
         outer = QVBoxLayout(self)
-        intro=QLabel('Detected components are listed below. Choose Install, Locate or Skip for missing items. Existing installations are not overwritten.\nFor current MiniMax H3 INT4 and INT8 diffusion checkpoints, open the Settings tab and use its checkpoint selector/download feature.\nPrompt Builder llama.cpp is optional; you can use the built-in or Ollama backend instead.')
+        intro=QLabel('Select an action for each component. H3 video checkpoints are in Settings.')
         intro.setWordWrap(True);outer.addWidget(intro)
         scroll=QScrollArea();scroll.setWidgetResizable(True);outer.addWidget(scroll,1)
         content=QWidget();self.rows=QVBoxLayout(content);scroll.setWidget(content)
@@ -261,7 +261,8 @@ class PreflightDialog(QDialog):
                 choices=[('Skip / no action', 'none'), ('Install / configure', 'image_setup')]
             elif record['key'] == 'relayvsr':
                 choices = ([('Installed X4 INT8 — no action', 'none'),
-                            ('Repair X4 INT8 (X2/X4 output)', 'relay_4')]
+                            ('Repair X4 INT8', 'relay_4'),
+                            ('Verify installation', 'relay_verify')]
                            if record['ok'] else
                            [('Install X4 INT8 (X2/X4 output)', 'relay_4'), ('Skip', 'none')])
             elif record['key'] == 'nvidia_vsr':
@@ -321,6 +322,21 @@ class PreflightDialog(QDialog):
             if choice == 'image_setup':
                 configure_image(self)
                 continue
+            if key == 'relayvsr' and choice == 'relay_verify':
+                owner = self.parent()
+                verify = getattr(owner, '_relay_verify', None)
+                if callable(verify):
+                    owner._run_preflight_vsr_action(self, verify)
+                else:
+                    QMessageBox.warning(self, 'RelayVSR', 'Verification is unavailable in this GUI version.')
+                continue
+            if record['ok'] and ((key == 'relayvsr' and choice == 'relay_4') or
+                                 (key == 'nvidia_vsr' and choice == 'repair')):
+                owner = self.parent()
+                repair = getattr(owner, '_relay_install' if key == 'relayvsr' else '_vsr_install', None)
+                if callable(repair):
+                    owner._run_preflight_vsr_action(self, repair)
+                    continue
             if choice == 'locate':
                 self.locate(key)
                 continue
