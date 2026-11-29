@@ -90,6 +90,19 @@ def main():
         if destination.exists():
             raise FileExistsError(f"Refusing to overwrite output: {destination}")
         os.replace(merged_output, destination)
+        performance = raw_output.with_suffix('.performance.json')
+        if performance.is_file():
+            # Keep the measured run receipt attached to the final named video,
+            # rather than a PID-specific temporary file removed below.
+            try:
+                data = json.loads(performance.read_text(encoding='utf-8'))
+                data['output'] = str(destination)
+                data['source_audio'] = str(source)
+                data['audio_mode'] = 'stream copy from source'
+                receipt = destination.with_suffix('.performance.json')
+                receipt.write_text(json.dumps(data, indent=2), encoding='utf-8')
+            except (OSError, ValueError) as exc:
+                log(f'VSR_WARNING: video saved; performance receipt could not be attached: {exc}')
         log(f"JOB_COMPLETE: {destination}")
     finally:
         for filename in (raw_output, merged_output):

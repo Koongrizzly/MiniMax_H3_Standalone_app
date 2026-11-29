@@ -17,11 +17,15 @@ import socket
 import subprocess
 import sys
 import time
+import hashlib
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from runtime.relayvsr.resources import AdaptiveSegments, atomic_json, memory_snapshot, GIB
 COMFY = ROOT/'models/relayvsr/native/native_comfy'
 MODELS = ROOT/'models/relayvsr/native'
 FILES = {
@@ -53,6 +57,7 @@ class BackendLogForwarder:
         self.completed_frames = 0
         self.current_segment_frames = 0
         self.last_overall_frames = -1
+        self.last_overall_percent = -1
 
     def configure_video(self, total_frames):
         """Track overall output frames; individual ComfyUI steps are segment-local."""
@@ -85,6 +90,9 @@ class BackendLogForwarder:
         percent = round(completed * 100 / self.total_frames)
         if not finished:
             percent = min(99, percent)
+        if percent == self.last_overall_percent and not finished:
+            return
+        self.last_overall_percent = percent
         print(f'RELAY_TOTAL_PROGRESS Upscaling | {percent}% | '
               f'{completed}/{self.total_frames}', flush=True)
 
@@ -115,7 +123,6 @@ class BackendLogForwarder:
             return
         # Extended mode gets every actual backend line, including model-load
         # and VRAM details. Normal mode filters RELAY_DETAIL lines out.
-        print('[RELAY_DETAIL] ' + line, flush=True)
         match = _RELAY_COUNTER.search(line)
         if match:
             percent, current, total = (int(v) for v in match.groups())
@@ -125,6 +132,7 @@ class BackendLogForwarder:
             # still provides all intermediate steps with Extended logging.
             if percent == 100 or percent == 0 and previous < 0 or percent >= previous + 5:
                 self.last_progress[phase] = percent
+                print('[RELAY_DETAIL] ' + line, flush=True)
                 print(f'RELAY_PROGRESS {phase} | {percent}% | {current}/{total}', flush=True)
             # Flash decoding produces output frames. The native decoder can
             # include padded/overlap frames, so scale its progress to the
@@ -134,6 +142,7 @@ class BackendLogForwarder:
                     self.current_segment_frames * min(current, total) / total)
                 self._overall_progress(done)
             return
+        print('[RELAY_DETAIL] ' + line, flush=True)
         stages = (
             ('Requested to load WAN22_RelayVSR', 'Loading INT8 Wan model'),
             ('Requested to load RelayFlash', 'Loading Flash decoder'),
@@ -152,7 +161,8 @@ def api(port,path,payload=None,timeout=10):
     req=Request('http://127.0.0.1:%d%s'%(port,path),data=data,
                 headers={'Content-Type':'application/json'} if data else {})
     with urlopen(req,timeout=timeout) as response:
-        return json.load(response)
+        data = response.read()
+        return json.loads(data) if data.strip() else {}
 
 
 def pick_port():
@@ -238,7 +248,7 @@ def wire(nodes,name,provided):
     return result
 
 
-def graph_for_video(nodes,filename,scale):
+def graph_for_video(nodes,filename,scale,stream_options=None,legacy_options=None):
     # The node schema is queried from the running native ComfyUI build, not assumed.
     wan,vae=FILES[4]  # X4 checkpoint for both requested output sizes.
     graph={}
@@ -276,12 +286,24 @@ def graph_for_video(nodes,filename,scale):
     pos=[conditioning,index_of_output(nodes,cond_name,'CONDITIONING')]
     latent=[conditioning,index_of_output(nodes,cond_name,'LATENT')]
     negative=[conditioning,index_of_output(nodes,cond_name,'CONDITIONING',1)] if cond_outputs.count('CONDITIONING')>1 else pos
-    sampler_name='KSampler'
+    sampler_name='GrizzlyRelaySampler' if stream_options is not None or legacy_options is not None else 'KSampler'
     sampler=set_node(nodes,graph,sampler_name,wire(nodes,sampler_name,{
       'model':[model,index_of_output(nodes,loader,'MODEL')],
       'positive':pos,'negative':negative,'latent_image':latent,
       'seed':0,'steps':1,'cfg':1.0,'sampler_name':'euler','scheduler':'simple','denoise':1.0,
     }))
+    if stream_options is not None:
+        saved = set_node(nodes, graph, 'GrizzlyRelayStream', {
+            'vae': [vae_node, index_of_output(nodes,vae_loader,'VAE')],
+            'samples': [sampler,index_of_output(nodes,sampler_name,'LATENT')],
+            'images': image, 'scale': scale, **stream_options})
+        return graph, saved
+    if legacy_options is not None:
+        saved = set_node(nodes, graph, 'GrizzlyRelayLegacy', {
+            'vae':[vae_node,index_of_output(nodes,vae_loader,'VAE')],
+            'samples':[sampler,index_of_output(nodes,sampler_name,'LATENT')],
+            'images':image,'scale':scale,**legacy_options})
+        return graph,saved
     decode_name='VSRDecode'
     decode_inputs=input_info(nodes,decode_name)
     decode_args={}
@@ -397,17 +419,30 @@ def video_meta(source):
         capture_output=True,text=True,check=True)
     data=json.loads(p.stdout)
     stream=data['streams'][0]
-    fps=Fraction(stream.get('avg_frame_rate','24/1'))
-    if fps<=0:fps=Fraction(24,1)
-    count=int(stream.get('nb_frames') or 0)
+    try:
+        fps=Fraction(stream.get('avg_frame_rate','0/1'))
+    except (ValueError,ZeroDivisionError) as exc:
+        raise ValueError('Source has no valid frame rate; cannot preserve timing') from exc
+    if fps<=0:
+        raise ValueError('Source has no valid frame rate; cannot preserve timing')
+    try:
+        count=int(stream.get('nb_frames') or 0)
+    except (TypeError,ValueError):
+        count=0
     if count<=0:
-        duration=float(stream.get('duration') or data.get('format',{}).get('duration') or 0)
-        count=math.ceil(duration*float(fps))
+        # Duration rounding in MKV can invent one extra frame. Count only this
+        # source stream when the container has no authoritative frame count.
+        log('[RELAY-PERF] Frame metadata unavailable; counting source frames once')
+        probe=subprocess.run([str(ffprobe),'-v','error','-select_streams','v:0',
+            '-count_frames','-show_entries','stream=nb_read_frames','-of','json',str(source)],
+            capture_output=True,text=True,check=True)
+        count=int(json.loads(probe.stdout)['streams'][0].get('nb_read_frames') or 0)
     if count<=0:raise RuntimeError('Could not determine source frame count')
     return int(stream['width']),int(stream['height']),fps,count
 
 
-def frame_plan(width, height, fps, total_frames, scale, free_gib=None, total_gib=None):
+def frame_plan(width, height, fps, total_frames, scale, free_gib=None, total_gib=None,
+               available_host_bytes=None, model_host_bytes=None, buffer_frames=2, post_workers=2):
     """Performance-first frame segments, scaled by available VRAM and X4 area.
 
     Start large and let the GPU work. A full-frame X4 restoration has the same
@@ -440,31 +475,49 @@ def frame_plan(width, height, fps, total_frames, scale, free_gib=None, total_gib
     # Avoid tiny chunks; 480 frames is already an ambitious trial, rather than
     # assuming unlimited clips can fit within a single graph.
     limit = max(24, min(640, (limit // 8) * 8))
+    vram_limit = limit
+    if available_host_bytes is None:
+        available_host_bytes = memory_snapshot()['available_bytes']
+    if model_host_bytes is None:
+        model_host_bytes = sum((MODELS / folder / name).stat().st_size for folder, name in
+            zip(('diffusion_models','vae'), FILES[4]) if (MODELS / folder / name).is_file())
+    # Native source import/conditioning plus bounded X4 output, model residency
+    # and measured-size workspace. This is a byte budget, not a RAM-percent cap.
+    per_frame = width * height * 3 * 4 * 3
+    fixed = int(model_host_bytes * 1.2) + (buffer_frames + 3*post_workers + 3) * pixels * 3 * 4 + GIB
+    ram_limit = max(0, (available_host_bytes - fixed) // max(1, per_frame) - 8)
+    if ram_limit < 24:
+        raise RuntimeError(f'Insufficient available RAM for models and bounded frame buffers: '
+                           f'available={available_host_bytes/GIB:.2f} GiB, fixed estimate={fixed/GIB:.2f} GiB')
+    limit = min(limit, (ram_limit // 8) * 8)
     segmented = total_frames > limit
     return {'limit': limit, 'segmented': segmented, 'total': total_frames,
             'pixels': pixels, 'fps': fps, 'free_gib': free_gib,
-            'total_gib': total_gib, 'base_frames': base}
+            'total_gib': total_gib, 'base_frames': base, 'vram_limit':vram_limit,
+            'ram_limit':ram_limit, 'available_host_bytes':available_host_bytes,
+            'fixed_host_bytes':fixed, 'host_bytes_per_frame':per_frame}
 
 
-def select_performance_launch_profile(plan):
-    """Fast only for bounded worksets; never choose HIGHVRAM solely by card size."""
-    import torch
-    free,total=torch.cuda.mem_get_info()
-    gib=float(1024**3)
-    free_gib,total_gib=free/gib,total/gib
-    # High residency benefits a *short* job whose X4 activation footprint is
-    # small. DynamicVRAM is more appropriate for long sequences / high res.
-    high=(not plan['segmented'] and plan['pixels'] <= 1_500_000
-          and total_gib>=23 and free_gib>=19)
-    if high:
-        flags=['--highvram','--disable-async-offload','--reserve-vram','1.5',
-               '--fast','fp16_accumulation','cublas_ops']
-        label='FAST GPU residency (bounded small workload)'
+def select_performance_launch_profile(plan, settings=None):
+    """One native Comfy residency manager; no MiniMax block hooks are installed."""
+    if settings is None:
+        path = ROOT / 'presets/setsave/minimax_h3_gui_last.json'
+        settings = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+    enabled = settings.get('vram_manager_enabled', True)
+    engine = settings.get('vram_residency_engine', 'static')
+    reserve = float(settings.get('vram_runtime_free_gb', 1.5)) if enabled else 1.5
+    streams = int(settings.get('vram_async_streams', 2))
+    flags = ['--reserve-vram', str(max(0, reserve)), '--fast', 'fp16_accumulation', 'cublas_ops',
+             '--cache-classic']
+    if streams > 0:
+        flags += ['--async-offload', str(streams)]
     else:
-        flags=['--reserve-vram','1.5','--fast','fp16_accumulation','cublas_ops']
-        label='Adaptive DynamicVRAM (avoids WDDM shared-memory spill)'
-    log(f'[RELAY-PERF] {label} | workset={plan["limit"]} frames, '
-        f'input={plan["total"]} frames | CUDA free={free_gib:.2f}/{total_gib:.2f} GiB')
+        flags += ['--disable-async-offload']
+    if enabled:
+        flags += ['--enable-dynamic-vram' if engine == 'dynamic' else '--disable-dynamic-vram']
+    log(f'[RELAY-PERF] Residency: {engine if enabled else "native automatic"}; '
+        f'native manager only, reserve={reserve:g} GiB, async streams={streams}. '
+        'MiniMax-specific block/refill controls are not applied to RelayVSR.')
     return flags
 
 
@@ -560,9 +613,42 @@ def join_segments(paths,destination,tmp_dir):
     ffmpeg=ROOT/'presets/bin/ffmpeg.exe'
     concat=tmp_dir/'concat.txt'
     # Paths are generated inside one temporary folder; use safe quoted local names.
-    concat.write_text(''.join("file '"+p.name+"'\n" for p in paths),encoding='utf-8')
+    entries=[]
+    for path in paths:
+        _width,_height,rate,count=video_meta(path)
+        entries.append("file '"+path.name+"'\nduration "+f'{float(Fraction(count,1)/rate):.12f}'+'\n')
+    concat.write_text(''.join(entries),encoding='utf-8')
+    # A very short final segment can have no B-frames while preceding segments
+    # have reordering. Keep PTS (presentation order), but normalize DTS/duration
+    # to a continuous CFR decode clock. Otherwise concat can report 26 frames
+    # at 156/7 FPS instead of 24 FPS even though all input segments are 24 FPS.
+    probe=subprocess.run([str(ROOT/'presets/bin/ffprobe.exe'),'-v','error',
+        '-select_streams','v:0','-show_entries','stream=avg_frame_rate,has_b_frames',
+        '-of','json',str(paths[0])],capture_output=True,text=True,check=True)
+    stream=json.loads(probe.stdout)['streams'][0]
+    fps=Fraction(stream['avg_frame_rate'])
+    delay=int(stream.get('has_b_frames',0))
+    clock=(f'setts=pts=round(PTS*TB*{fps.numerator}/{fps.denominator})*{fps.denominator}/({fps.numerator}*TB)'
+           f':dts=(N-{delay})*{fps.denominator}/({fps.numerator}*TB):duration={fps.denominator}/({fps.numerator}*TB)')
     execute([ffmpeg,'-hide_banner','-loglevel','error','-y','-f','concat','-safe','0',
-             '-i',concat,'-an','-c:v','copy','-movflags','+faststart',destination])
+             '-i',concat,'-an','-c:v','copy','-bsf:v',clock,'-movflags','+faststart',destination])
+
+
+def verify_packet_clock(path, fps, count):
+    """Inspect compressed packet timestamps; no second full video decode."""
+    cp = subprocess.run([str(ROOT/'presets/bin/ffprobe.exe'),'-v','error','-select_streams','v:0',
+        '-show_entries','packet=pts,dts,duration:stream=time_base','-of','json',str(path)],
+        capture_output=True,text=True,check=True)
+    data = json.loads(cp.stdout)
+    timebase = Fraction(data['streams'][0]['time_base'])
+    packets = data.get('packets',[])
+    pts = sorted(Fraction(int(packet['pts'])) * timebase * fps for packet in packets)
+    if len(pts) != count or any(value != i for i,value in enumerate(pts)):
+        raise RuntimeError('Final presentation timestamps contain missing, duplicated, negative or off-grid frames')
+    dts = [int(packet['dts']) for packet in packets]
+    if any(b <= a for a,b in zip(dts,dts[1:])):
+        raise RuntimeError('Final decode timestamps are not strictly increasing')
+    return {'packets':count,'presentation_clock':'exact CFR','fps':str(fps)}
 
 
 def require_cuda():
@@ -574,163 +660,247 @@ def require_cuda():
     except (ImportError, AssertionError, OSError) as exc:
         raise RuntimeError('RelayVSR CUDA environment is missing or broken; use Install / Repair') from exc
 
+
+
+def stop_backend(server, stream):
+    if server is not None and server.poll() is None:
+        # Portable Windows Python may be a launcher with a child interpreter.
+        # Stop only the backend tree we created; never use image-name kills.
+        if os.name == 'nt':
+            subprocess.run(['taskkill', '/PID', str(server.pid), '/T', '/F'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            server.terminate()
+        try:
+            server.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait()
+    if stream is not None:
+        stream.close()
+
+
 def main():
-    parser=argparse.ArgumentParser()
-    parser.add_argument('--verify-imports',action='store_true')
+    from runtime.relayvsr.recovery import identity, SegmentJournal
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--verify-imports', action='store_true')
     parser.add_argument('--input')
     parser.add_argument('--output')
-    parser.add_argument('--scale',type=int,choices=(1,2,3,4))
-    args=parser.parse_args()
-    # Do not launch native ComfyUI or accept a misleading verify result on CPU Torch.
+    parser.add_argument('--scale', type=int, choices=(1,2,3,4))
+    parser.add_argument('--segment-frames', type=int, help='Controlled benchmark/diagnostic starting size (24..640)')
+    parser.add_argument('--no-adapt', action='store_true', help='Fixed-size controlled comparison')
+    parser.add_argument('--post-buffer-frames', type=int, default=2, choices=range(1,9))
+    parser.add_argument('--post-workers', type=int, default=2, choices=range(1,5))
+    parser.add_argument('--encoder', default='auto', choices=('auto','libx264','h264_nvenc'))
+    parser.add_argument('--legacy-output', action='store_true', help='Diagnostic comparison of original accumulation path')
+    parser.add_argument('--residency-engine', choices=('static','dynamic'),
+                        help='Diagnostic override; saved GUI settings remain unchanged')
+    args = parser.parse_args()
     require_cuda()
     validate_files(None if args.verify_imports else args.scale)
     if args.verify_imports:
-        # This deliberately does not call native inference or falsely claim a GPU test.
-        log('NATIVE_SOURCE_OK: native RelayVSR model code present; GPU inference not verified')
+        log('NATIVE_SOURCE_OK: GPU inference not performed')
         return
     if not args.input or not args.output or args.scale is None:
         parser.error('--input --output --scale are required')
-    source=Path(args.input).resolve()
-    output=Path(args.output).resolve()
-    if not source.is_file() or output.exists():
-        raise RuntimeError('Input missing or output already exists')
-    if output.suffix.lower()!='.mp4':raise RuntimeError('Output must be MP4')
-    output.parent.mkdir(parents=True,exist_ok=True)
-    input_dir=ROOT/'runtime/relayvsr/native_input'
-    output_dir=ROOT/'runtime/relayvsr/native_output'
-    input_dir.mkdir(parents=True,exist_ok=True)
-    output_dir.mkdir(parents=True,exist_ok=True)
-    width,height,fps,total_frames=video_meta(source)
+    source, output = Path(args.input).resolve(), Path(args.output).resolve()
+    if not source.is_file() or output.exists() or output.suffix.lower() != '.mp4':
+        raise ValueError('Input missing, output already exists, or output is not MP4')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    width, height, fps, total = video_meta(source)
     import torch
-    _free, _total = torch.cuda.mem_get_info()
-    plan=frame_plan(width,height,fps,total_frames,args.scale,
-                    _free/(1024**3), _total/(1024**3))
-    log(f'[RELAY-PERF] performance-first segments: {plan["limit"]} frames '
-        f'(available VRAM={plan["free_gib"]:.2f} GiB; '
-        f'internal X4 area={plan["pixels"]} pixels)')
-    # Chunked jobs use a shared ComfyUI process, never reload model per chunk.
-    temp_dir=tempfile.TemporaryDirectory(prefix='relayvsr_segments_')
-    work=Path(temp_dir.name)
-    linked=[]
-    if not plan['segmented']:
-        filename='relayvsr_'+uuid4().hex+source.suffix.lower()
-        path=input_dir/filename
-        try:os.link(source,path)
-        except OSError:shutil.copy2(source,path)
-        linked.append(path)
-    else:
-        filename=None
-        log(f'[RELAY-PERF] long clip: {total_frames} frames -> '
-            f'{len(segment_frames(total_frames,plan["limit"]))} bounded segments '
-            f'(max {plan["limit"]} output frames each)')
-    port=pick_port()
-    # Register the portable checkpoints without copying or altering the vendored backend.
-    # This generated YAML only configures the temporary native ComfyUI process;
-    # all persistent user settings remain JSON under presets/setsave.
-    model_paths=ROOT/'runtime/relayvsr/native_model_paths.yaml'
+    free, vram = torch.cuda.mem_get_info()
+    plan = frame_plan(width, height, fps, total, args.scale, free/GIB, vram/GIB,
+                      buffer_frames=args.post_buffer_frames,post_workers=args.post_workers)
+    if args.segment_frames is not None:
+        if not 24 <= args.segment_frames <= 640:
+            parser.error('--segment-frames must be 24..640')
+        if args.segment_frames > plan['ram_limit']:
+            raise RuntimeError('Requested benchmark size exceeds available host byte budget')
+        plan['limit'] = args.segment_frames
+    specification, fingerprint = identity(source, width, height, fps, total, args.scale)
+    # Keep diagnostic modes isolated from production recovery results.
+    specification['encoder'] = args.encoder
+    specification['legacy_output'] = args.legacy_output
+    specification['models'] = {name:{'bytes':path.stat().st_size,'mtime_ns':path.stat().st_mtime_ns}
+        for folder,name in zip(('diffusion_models','vae'),FILES[4])
+        for path in [MODELS/folder/name]}
+    launch_settings = None
+    if args.residency_engine is not None:
+        settings_path = ROOT/'presets/setsave/minimax_h3_gui_last.json'
+        launch_settings = json.loads(settings_path.read_text(encoding='utf-8')) if settings_path.is_file() else {}
+        launch_settings.update(vram_manager_enabled=True,vram_residency_engine=args.residency_engine)
+        specification['residency_override'] = args.residency_engine
+    fingerprint = hashlib.sha256(json.dumps(specification,sort_keys=True).encode()).hexdigest()[:20]
+    work = output.parent / ('.relayvsr_' + fingerprint)
+    journal = SegmentJournal(work, specification)
+    cursor = journal.verify(video_meta)
+    log('[RELAY-PERF] PLAN ' + json.dumps({k:str(v) if isinstance(v,Fraction) else v for k,v in plan.items()}))
+    if cursor:
+        log(f'[RELAY-PERF] recovery: verified {cursor}/{total} frames; completed segments retained')
+    input_dir, output_dir = work / 'input', work / 'native_output'
+    input_dir.mkdir(exist_ok=True)
+    output_dir.mkdir(exist_ok=True)
+    (work/'temp').mkdir(exist_ok=True)
+    (work/'user').mkdir(exist_ok=True)
+    model_paths = work / 'model_paths.yaml'
     model_paths.write_text('grizzlymax_relayvsr:\n  base_path: '+str(MODELS).replace('\\','/')+
-                           '\n  diffusion_models: diffusion_models\n  vae: vae\n',encoding='utf-8')
-    command=[sys.executable,'-u',str(COMFY/'main.py'),'--listen','127.0.0.1',
-             '--port',str(port),'--disable-auto-launch',
-             '--extra-model-paths-config',str(model_paths),
-             '--input-directory',str(input_dir),'--output-directory',str(output_dir)]
-    command.extend(select_performance_launch_profile(plan))
-    log('Launching isolated native ComfyUI on loopback; requested output=X%d, model=X4 INT8'%args.scale)
-    server_log=ROOT/'logs/relayvsr_native_backend.log'
-    server_log.parent.mkdir(parents=True,exist_ok=True)
-    server_stream=server_log.open('w',encoding='utf-8',errors='replace')
-    backend_forwarder=BackendLogForwarder(server_log)
-    backend_forwarder.configure_video(total_frames)
-    server=subprocess.Popen(command,cwd=str(COMFY),stdout=server_stream,
-                            stderr=subprocess.STDOUT)
+        '\n  diffusion_models: diffusion_models\n  vae: vae\n  custom_nodes: '+
+        str(ROOT/'runtime/relayvsr/custom_nodes').replace('\\','/')+'\n', encoding='utf-8')
+    controller = AdaptiveSegments(plan['limit'], width, height)
+    port, server, server_stream, forwarder, schemas = None, None, None, None, None
+    attempts = 0
+    launched = 0
+    total_start = time.monotonic()
     try:
-        deadline=time.monotonic()+180
-        while time.monotonic()<deadline:
-            backend_forwarder.poll()
-            if server.poll() is not None:
-                server_stream.flush()
-                tail=server_log.read_text(encoding='utf-8',errors='replace')[-6000:]
-                raise RuntimeError('Native ComfyUI startup failed:\n'+tail)
+        while cursor < total:
+            if server is None:
+                port = pick_port()
+                launched += 1
+                backend_log = work / f'backend_{time.time_ns()}.log'
+                server_stream = backend_log.open('w',encoding='utf-8',errors='replace')
+                command = [sys.executable,'-B','-u',str(COMFY/'main.py'),'--listen','127.0.0.1',
+                    '--port',str(port),'--disable-auto-launch','--extra-model-paths-config',str(model_paths),
+                    '--input-directory',str(input_dir),'--output-directory',str(output_dir),
+                    '--temp-directory',str(work/'temp'),'--user-directory',str(work/'user')]
+                command += select_performance_launch_profile(plan,launch_settings)
+                environment = os.environ.copy()
+                environment['PYTHONDONTWRITEBYTECODE'] = '1'
+                server = subprocess.Popen(command,cwd=str(COMFY),stdout=server_stream,
+                                          stderr=subprocess.STDOUT,env=environment)
+                forwarder = BackendLogForwarder(backend_log)
+                forwarder.configure_video(total)
+                deadline = time.monotonic()+180
+                while time.monotonic() < deadline:
+                    forwarder.poll()
+                    if server.poll() is not None:
+                        raise RuntimeError(f'Native backend startup failed; see {backend_log}')
+                    try:
+                        schemas = api(port,'/object_info',timeout=4)
+                        break
+                    except (OSError,ValueError):
+                        time.sleep(1)
+                else:
+                    raise RuntimeError(f'Native backend startup timeout; see {backend_log}')
+                if 'GrizzlyRelayStream' not in schemas and not args.legacy_output:
+                    raise RuntimeError(f'Streaming node did not load; see {backend_log}')
+            count = min(controller.limit, total-cursor)
+            begin, end = max(0,cursor-4), min(total,cursor+count+4)
+            keep_begin, keep_end = cursor-begin, cursor-begin+count
+            segment_number = len(journal.data['completed'])
+            ticket = f'segment_{segment_number:04d}_{uuid4().hex[:10]}'
+            segment_source = input_dir / (ticket+'.mkv')
+            segment_start = time.monotonic()
             try:
-                schemas=api(port,'/object_info',timeout=4)
-                break
-            except (OSError,ValueError):time.sleep(1)
-        else:raise RuntimeError('Native ComfyUI startup timed out')
-        log('Native graph validated against %d installed node schemas'%len(schemas))
-        segments=segment_frames(total_frames,plan['limit']) if plan['segmented'] else [(0,total_frames,0,total_frames)]
-        collected=[]
-        for segment_idx,(begin,end,keep_begin,keep_end) in enumerate(segments):
-            # Each segment's output includes only its non-overlapping region.
-            backend_forwarder.begin_segment(
-                segment_idx * plan['limit'] if plan['segmented'] else 0,
-                keep_end - keep_begin)
-            if plan['segmented']:
-                segment_source=work/f'source_{segment_idx:04d}.mp4'
-                create_segment(source,segment_source,begin,end,fps)
-                filename=f'relayvsr_seg_{uuid4().hex}.mp4'
-                path=input_dir/filename
-                try:os.link(segment_source,path)
-                except OSError:shutil.copy2(segment_source,path)
-                linked.append(path)
-            graph,save_node=graph_for_video(schemas,filename,args.scale)
-            submitted=api(port,'/prompt',{'prompt':graph,'client_id':'grizzlymax-relayvsr'},timeout=30)
-            if 'error' in submitted:
-                raise RuntimeError('Native workflow rejected: '+json.dumps(submitted)[:2000])
-            pid=submitted['prompt_id']
-            log(f'Running native RelayVSR segment {segment_idx+1}/{len(segments)}: '+pid)
-            deadline=time.monotonic()+7200
-            while time.monotonic()<deadline:
-                backend_forwarder.poll()
-                if server.poll() is not None:raise RuntimeError('Native ComfyUI process exited during inference')
-                history=api(port,'/history/'+pid,timeout=20).get(pid)
-                if history:
-                    backend_forwarder.poll()
-                    status=history.get('status',{})
-                    if status.get('status_str')=='error':
-                        raise RuntimeError('Native ComfyUI error: '+json.dumps(status.get('messages',[]))[-3000:])
-                    result_path=find_saved_video(history,save_node,graph,output_dir)
-                    if result_path is None:
-                        node_result=history.get('outputs',{}).get(save_node,{})
-                        raise RuntimeError('Workflow finished but SaveVideo MP4 is missing; '
-                                           'history fields=%s, output_dir=%s' %
-                                           (list(node_result) if isinstance(node_result,dict) else [], output_dir))
-                    if plan['segmented']:
-                        clean=work/f'clean_{segment_idx:04d}.mp4'
-                        trim_output(result_path,clean,keep_begin,keep_end,fps)
-                        collected.append(clean)
-                        result_path.unlink(missing_ok=True)
-                    else:
-                        os.replace(result_path,output)
-                    break
-                time.sleep(2)
-            else:
-                raise RuntimeError('Native inference timed out')
-            # Always remove completed segment input immediately.
-            if plan['segmented']:
-                linked[-1].unlink(missing_ok=True)
+                # Lossless intermediate; no repeated H.264 generation before AI.
+                execute([ROOT/'presets/bin/ffmpeg.exe','-hide_banner','-loglevel','error','-y',
+                    '-ss',f'{float(Fraction(begin,1)/fps):.9f}','-i',source,'-an',
+                    '-frames:v',str(end-begin),'-fps_mode','cfr','-r',str(fps),
+                    '-c:v','ffv1','-level','3',segment_source])
+                options = {'fps_num':fps.numerator,'fps_den':fps.denominator,
+                    'keep_begin':keep_begin,'keep_end':keep_end,'buffer_frames':args.post_buffer_frames,
+                    'post_workers':args.post_workers,
+                    'filename_prefix':ticket,'encoder':args.encoder}
+                graph, save_node = graph_for_video(schemas,segment_source.name,args.scale,
+                    None if args.legacy_output else options, options if args.legacy_output else None)
+                forwarder.begin_segment(cursor,count)
+                native_start = time.monotonic()
+                submitted = api(port,'/prompt',{'prompt':graph,'client_id':'grizzlymax-relayvsr'},timeout=30)
+                if 'error' in submitted:
+                    raise ValueError('Native graph rejected: '+json.dumps(submitted)[:3000])
+                pid = submitted['prompt_id']
+                log(f'[RELAY-PERF] segment {segment_number+1}: keep [{cursor},{cursor+count}), '
+                    f'decode [{begin},{end}), buffer={args.post_buffer_frames}, prompt_id={pid}')
+                deadline = time.monotonic()+7200
+                while time.monotonic() < deadline:
+                    forwarder.poll()
+                    if server.poll() is not None:
+                        raise RuntimeError(f'Native backend crashed; see {backend_log}')
+                    history = api(port,'/history/'+pid,timeout=20).get(pid)
+                    if history:
+                        if history.get('status',{}).get('status_str') == 'error':
+                            messages = json.dumps([{key: data.get(key) for key in
+                                ('exception_type','exception_message','node_type','node_id')}
+                                for kind, data in history.get('status',{}).get('messages',[])
+                                if kind in ('execution_error','execution_interrupted')])[:3000]
+                            raise RuntimeError('Native segment failed: '+messages)
+                        break
+                    time.sleep(2)
+                else:
+                    raise TimeoutError('Native inference timeout')
+                forwarder.poll()
+                native_seconds = time.monotonic()-native_start
+                result_path = find_saved_video(history,save_node,graph,output_dir)
+                if result_path is None:
+                    raise ValueError('Completed graph produced no valid video')
+                clean = work / f'clean_{segment_number:04d}_{uuid4().hex[:10]}.mp4'
+                final_start = time.monotonic()
+                if args.legacy_output:
+                    trim_output(result_path,clean,keep_begin,keep_end,fps)
+                    metrics = json.loads(result_path.with_suffix('.metrics.json').read_text(encoding='utf-8'))
+                else:
+                    metrics_path = result_path.with_suffix('.metrics.json')
+                    metrics = json.loads(metrics_path.read_text(encoding='utf-8'))
+                    os.replace(result_path,clean)
+                actual = video_meta(clean)
+                expected = (width*args.scale,height*args.scale,fps,count)
+                if actual != expected:
+                    raise ValueError(f'Segment output mismatch: {actual} != {expected}')
+                seconds = time.monotonic()-segment_start
+                metrics.update(native_seconds=native_seconds,segment_seconds=seconds,
+                               native_prompt_id=pid,
+                               finalization_seconds=time.monotonic()-final_start)
+                journal.commit(cursor,cursor+count,clean,metrics)
+                cursor += count
+                attempts = 0
+                forwarder.finish_segment()
+                decision = controller.observe(count,seconds,metrics.get('resources',{}))
+                if args.no_adapt:
+                    controller.limit = plan['limit']
+                    decision.update(next=controller.limit,reason='fixed benchmark size')
+                eta = (total-cursor)/max(0.001,count/seconds)
+                log('[RELAY-PERF] SEGMENT '+json.dumps({'completed':cursor,'total':total,
+                    'eta_seconds':eta,'decision':decision,'metrics':metrics}))
+                # The input and graph-specific decoded objects are disposable;
+                # completed media and receipts remain for crash recovery.
                 segment_source.unlink(missing_ok=True)
-            backend_forwarder.finish_segment()
-            log(f'[RELAY-PERF] segment {segment_idx+1}/{len(segments)} complete')
-        if plan['segmented']:
-            join_segments(collected,output,work)
-            _w,_h,_fps,actual_frames=video_meta(output)
-            if abs(actual_frames-total_frames)>1:
-                raise RuntimeError(f'Assembled frame-count mismatch: {actual_frames} vs {total_frames}')
-        # Report 100% only after the final MP4 has been assembled/verified.
-        backend_forwarder._overall_progress(total_frames, finished=True)
+                try:
+                    api(port,'/history',{'delete':[pid]})
+                except OSError as exc:
+                    log(f'[RELAY-PERF] history cleanup deferred: {exc}')
+            except (RuntimeError,OSError,TimeoutError) as exc:
+                description = str(exc).lower()
+                if not isinstance(exc, (OSError, TimeoutError)) and not any(token in description for token in (
+                        'out of memory', 'memoryerror', 'alloc', 'backend crashed', 'timed out', 'connection')):
+                    raise
+                attempts += 1
+                decision = controller.observe(count,max(0.001,time.monotonic()-segment_start),{},failed=True)
+                log('[RELAY-PERF] RETRY '+json.dumps({'error':str(exc),'attempt':attempts,'decision':decision}))
+                stop_backend(server,server_stream)
+                server = server_stream = None
+                if attempts >= 3 or controller.limit >= count:
+                    raise RuntimeError(f'RelayVSR stopped after recoverable retries; completed segments retained in {work}') from exc
+        final_start = time.monotonic()
+        staged = work / ('assembled_'+uuid4().hex[:10]+'.mp4')
+        join_segments(journal.paths(),staged,work)
+        if video_meta(staged) != (width*args.scale,height*args.scale,fps,total):
+            raise RuntimeError('Final output geometry/FPS/frame count mismatch')
+        clock_check = verify_packet_clock(staged,fps,total)
+        if output.exists():
+            raise FileExistsError(f'Refusing to replace an existing output: {output}')
+        os.replace(staged,output)
+        summary = {'output':str(output),'frames':total,'work':str(work),'backend_launches':launched,
+                   'wall_seconds':time.monotonic()-total_start,'join_seconds':time.monotonic()-final_start,
+                   'clock_verification':clock_check,
+                   'segments':journal.data['completed']}
+        atomic_json(output.with_suffix('.performance.json'),summary)
+        if forwarder:
+            forwarder._overall_progress(total,finished=True)
         log('NATIVE_COMPLETE: '+str(output))
-        return
     finally:
-        backend_forwarder.poll()
-        if server.poll() is None:
-            server.terminate()
-            try:server.wait(timeout=12)
-            except subprocess.TimeoutExpired:server.kill();server.wait()
-        server_stream.close()
-        backend_forwarder.poll(final=True)
-        for path in linked:
-            path.unlink(missing_ok=True)
-        temp_dir.cleanup()
+        if forwarder:
+            forwarder.poll(final=True)
+        stop_backend(server,server_stream)
 
 
 if __name__=='__main__':
