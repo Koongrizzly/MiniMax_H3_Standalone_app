@@ -1363,7 +1363,7 @@ class MainWindow(QMainWindow):
     # Effect-browser metadata is deliberately UI-only: never stored in event JSON.
     _EFFECT_GROUPS = (
         ('Text & Titles', '#AD93E5', ('Text Overlay', 'Pop Open', 'Side Slam', 'Stamp', 'Slide in',
-          'Beat punch', 'Wobble', 'Neon tag', 'Echo Typography', 'Word Storm', 'Scramble Title',
+          'Beat punch', 'Wobble', 'Neon tag', 'Echo Typography', 'Word Storm', 'Scramble Title', 'Terminal Scramble',
           'Rolling Number', 'Speech Balloon / Callout', 'Corner Label', 'Scrolling Ticker',
           'Text Reveal', 'Comic Burst')),
         ('Music Reactive', '#45BFA4', ('Equalizer 3-Band', 'Equalizer 12-Band', 'Equalizer LED', 'Equalizer Radial', 'Equalizer Mirror', 'Beat Heart',
@@ -1386,6 +1386,7 @@ class MainWindow(QMainWindow):
         'Beat punch': 'Text punches on a beat', 'Wobble': 'Text rocks and wobbles',
         'Glitch': 'Flickering digital text glitch', 'Neon tag': 'Bright neon-style label',
         'Echo Typography': 'Repeated text trails', 'Word Storm': 'Words scatter across the frame',
+        'Terminal Scramble': 'Progressive terminal decoding with a moving scramble edge and music reaction',
         'Scramble Title': 'Random characters decode into title and credit',
         'Rolling Number': 'Spinning digits stop at your chosen number',
         'Speech Balloon / Callout': 'Speech, thought and pointer bubbles',
@@ -2853,7 +2854,7 @@ class MainWindow(QMainWindow):
             self.edit_clock_effect(ev); return
         if style.startswith('Beat: '):
             self.edit_screen_beat_effect(ev, idx); return
-        if style not in ('Linked Callout','Data Card','Analysis Panel / Counter','Text Reveal','Planar Overlay','Scramble Title','Rolling Number','Speech Balloon / Callout',
+        if style not in ('Linked Callout','Data Card','Analysis Panel / Counter','Text Reveal','Planar Overlay','Scramble Title','Terminal Scramble','Rolling Number','Speech Balloon / Callout',
                          'Equalizer 3-Band','Equalizer 12-Band','Equalizer LED','Equalizer Radial','Equalizer Mirror'):
             QMessageBox.information(self,'Select an effect','This effect does not have specialized settings.')
             return
@@ -2898,6 +2899,28 @@ class MainWindow(QMainWindow):
                     ('Entrance animation:',balloon_animation),('Entrance duration (s):',balloon_animate_duration)]:
                 form.addRow(label,widget)
             hint=QLabel('Text supports manual line breaks in the table. The balloon is centered at X/Y and its pointer uses independent X/Y offsets. The event color controls the outline. Use the timeline for Start/End and fades. No PNG required.')
+        elif style == 'Terminal Scramble':
+            form.labelForField(title).hide();title.hide()
+            terminal_text=QTextEdit();terminal_text.setPlainText(str(ev.get('text','')));terminal_text.setMaximumHeight(85)
+            form.addRow('Terminal text:',terminal_text)
+            terminal_controls={}
+            for label,key,widget in [
+                ('Reveal duration (s):','terminal_duration',spin_double(.05,120,float(ev.get('terminal_duration',1.8)),2,.1)),
+                ('Font size:','terminal_size',spin_int(8,240,int(ev.get('terminal_size',32)))),
+                ('Scramble edge characters:','terminal_edge',spin_int(1,24,int(ev.get('terminal_edge',5)))),
+                ('Character changes/sec:','terminal_rate',spin_int(1,120,int(ev.get('terminal_rate',24)))),
+                ('Maximum line characters:','terminal_columns',spin_int(8,120,int(ev.get('terminal_columns',48)))),
+                ('Panel opacity (%):','terminal_panel_opacity',spin_int(0,100,int(ev.get('terminal_panel_opacity',72)))),
+                ('Audio flicker strength (%):','terminal_flicker',spin_int(0,100,int(ev.get('terminal_flicker',50))))]:
+                terminal_controls[key]=widget;form.addRow(label,widget)
+            terminal_colors={}
+            for label,key,default in [('Decoded text','color','#DCEBB4'),('Scrambling edge','terminal_edge_color','#A4D83B'),('Background','terminal_panel_color','#08110A')]:
+                edit=QLineEdit(str(ev.get(key,default)))
+                choose=button('Pick...',lambda edit=edit: (lambda picked: edit.setText(picked.name()) if picked.isValid() else None)(QColorDialog.getColor(QColor(edit.text()),dlg)))
+                row=QHBoxLayout();row.addWidget(edit);row.addWidget(choose);box=QWidget();box.setLayout(row)
+                terminal_colors[key]=edit;form.addRow(label+':',box)
+            hint=QLabel('The decoded text stays fixed while a short leading edge cycles through symbols. Use Audio reaction in the effects timeline for band, intensity and smoothing. Audio also changes the scramble flicker, without changing the reveal timing.')
+            dlg.resize(570,650)
         elif style in ('Scramble Title','Rolling Number'):
             anim_duration=spin_double(.05,120,float(ev.get('scramble_duration',1.5)),2,.1)
             anim_order=fixed_combo(['Left to right','Right to left','Random'],str(ev.get('scramble_order','Left to right')))
@@ -2974,8 +2997,17 @@ class MainWindow(QMainWindow):
         cancel=button('Cancel',dlg.reject);save=button('Save',dlg.accept)
         controls.addWidget(cancel);controls.addWidget(save)
         if dlg.exec()!=QDialog.DialogCode.Accepted:return
-        ev['text']=title.text()
-        if style.startswith('Equalizer'):
+        if style == 'Terminal Scramble':
+            if any(not QColor(edit.text()).isValid() for edit in terminal_colors.values()):
+                QMessageBox.warning(self,'Invalid color','Enter valid colors. No changes were saved.');return
+            ev['text']=terminal_text.toPlainText()
+            ev.update({key:widget.value() for key,widget in terminal_controls.items()})
+            ev.update({key:edit.text().strip() for key,edit in terminal_colors.items()})
+        else:
+            ev['text']=title.text()
+        if style == 'Terminal Scramble':
+            pass
+        elif style.startswith('Equalizer'):
             from PySide6.QtGui import QColor as _Color
             edits=[entry.text().strip() for entry in colors]
             for raw in edits:
@@ -3046,8 +3078,8 @@ class MainWindow(QMainWindow):
                           'Industrial Warning Frame','Horizontal Line','Vertical Line')
         is_text=style in ('Text Overlay','Pop Open','Side Slam','Stamp','Slide in',
                           'Beat punch','Wobble','Glitch','Neon tag','Echo Typography',
-                          'Word Storm','Corner Label','Scrolling Ticker','Text Reveal','Scramble Title','Rolling Number','Speech Balloon / Callout')
-        self.composite_edit_button.setVisible(style.startswith('Beat: ') or style in ('Clock','Linked Callout','Data Card','Analysis Panel / Counter','Text Reveal','Planar Overlay','Scramble Title','Rolling Number','Speech Balloon / Callout','Equalizer 3-Band','Equalizer 12-Band','Equalizer LED','Equalizer Radial','Equalizer Mirror'))
+                          'Word Storm','Corner Label','Scrolling Ticker','Text Reveal','Scramble Title','Terminal Scramble','Rolling Number','Speech Balloon / Callout')
+        self.composite_edit_button.setVisible(style.startswith('Beat: ') or style in ('Clock','Linked Callout','Data Card','Analysis Panel / Counter','Text Reveal','Planar Overlay','Scramble Title','Terminal Scramble','Rolling Number','Speech Balloon / Callout','Equalizer 3-Band','Equalizer 12-Band','Equalizer LED','Equalizer Radial','Equalizer Mirror'))
         self.typography_panel.setVisible(is_text)
         self.frame_panel.setVisible(is_frame)
         self.line_panel.setVisible(is_line)
@@ -3099,7 +3131,7 @@ class MainWindow(QMainWindow):
             'Linked Callout': 'TARGET IDENTIFIED', 'Data Card': 'DATA RECORD',
             'Analysis Panel / Counter': 'SYSTEM ANALYSIS', 'Text Reveal': 'FUTURE LOADING',
             'Planar Overlay':'ACCESS GRANTED',
-            'Scramble Title': 'THE SIMULATION', 'Rolling Number': '847291',
+            'Terminal Scramble': 'SYSTEM ONLINE | ACCESS GRANTED', 'Scramble Title': 'THE SIMULATION', 'Rolling Number': '847291',
             'Speech Balloon / Callout': 'HELLO, SIMULATION!',
             'Free Line': '', 'Arrow Line': '',
             'Corner Label': 'FOREST - EMPTY 0.87', 'Scrolling Ticker': 'SYSTEM READY  •  AUDIO ACTIVE',
@@ -3120,6 +3152,11 @@ class MainWindow(QMainWindow):
                 balloon_tail_x=12,balloon_tail_y=18,balloon_animation='Pop',
                 balloon_animate_duration=.4,fade_in=0,fade_out=.25,
                 end=round(start+4,3))
+        if style == 'Terminal Scramble':
+            ev.update(x=50,y=82,color='#DCEBB4',font_family='Consolas',terminal_size=32,
+                      terminal_duration=1.8,terminal_edge=5,terminal_rate=24,terminal_columns=48,
+                      terminal_panel_opacity=72,terminal_panel_color='#08110A',terminal_edge_color='#A4D83B',
+                      terminal_flicker=50,fade_in=0,fade_out=.15,end=round(start+4,3))
         if style in ('Scramble Title','Rolling Number'):
             ev.update(x=50,y=48,color='#ACACAC',font_family='Consolas',
                       scramble_font_size=72 if style=='Scramble Title' else 92,

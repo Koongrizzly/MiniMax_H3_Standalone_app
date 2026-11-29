@@ -488,7 +488,7 @@ MOTION_STUDIO_STYLES = (
     'Warning Stripes', 'Lightning Bolts', 'Glitch Blocks', 'Film Burn',
     'Animated Arrows', 'Echo Typography', 'Word Storm', 'Starfield Rush',
     'Halftone Burst', 'Kinetic Grid',
-    'Scramble Title', 'Rolling Number', 'Speech Balloon / Callout',
+    'Scramble Title', 'Terminal Scramble', 'Rolling Number', 'Speech Balloon / Callout',
     'Speedometer HUD', 'Warning Meter', 'Scanning HUD', 'Arrow Impact',
     'Heartbeat', 'Rotary Mechanism',
     'Equalizer 3-Band', 'Equalizer 12-Band', 'Equalizer LED', 'Equalizer Radial', 'Equalizer Mirror', 'Beat Heart',
@@ -1202,6 +1202,75 @@ def _scramble_chars(text: str, elapsed: float, duration: float, order: str,
     return ''.join(result)
 
 
+def _terminal_cells(lines, progress, edge, seed, tick):
+    """Return stable decoded cells and a short moving frontier; no retained state."""
+    count = sum(not ch.isspace() for line in lines for ch in line)
+    locked = min(count, max(0, int(clamp(progress)*count)))
+    alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#$%&@/<>+-'
+    rank = 0
+    result = []
+    for line in lines:
+        row = []
+        for ch in line:
+            if ch.isspace():
+                row.append((' ', False))
+                continue
+            if rank < locked:
+                row.append((ch, False))
+            elif rank < locked + edge:
+                row.append((alphabet[_scramble_hash(seed,tick,rank,7)%len(alphabet)], True))
+            else:
+                row.append((' ', False))
+            rank += 1
+        result.append(row)
+    return result
+
+
+def _draw_terminal_scramble(p, w, h, t, event, project):
+    import textwrap
+    start, end = float(event.get('start',0)), float(event.get('end',0))
+    local = t-start
+    sf = min(w/1280,h/720)
+    columns = max(8,int(event.get('terminal_columns',48)))
+    lines = [line for paragraph in str(event.get('text','')).splitlines()
+             for line in (textwrap.wrap(paragraph, width=columns, replace_whitespace=False) or [''])]
+    if not lines or not any(line.strip() for line in lines): return
+    duration = max(.01,min(float(event.get('terminal_duration',1.8)),end-start))
+    _, energy = reaction_transform(event,project,t)
+    flicker = clamp(float(event.get('terminal_flicker',50))/100)*clamp(energy)
+    rate = max(1,float(event.get('terminal_rate',24)))
+    # Audio adds deterministic phase variation, never rewinds the decoded text.
+    tick = int(local*rate + flicker*5)
+    cells = _terminal_cells(lines,local/duration,max(1,int(event.get('terminal_edge',5))),int(event.get('seed',1234)),tick)
+    size = max(6,float(event.get('terminal_size',32))*sf)
+    font = _font(str(event.get('font_family') or 'Consolas'),size,False)
+    fm = QFontMetricsF(font)
+    cell = max(fm.horizontalAdvance(ch) for ch in 'MW@0123456789')
+    ratio = min(1., w*.88/max(1,cell*max(map(len,lines))+size), h*.85/max(1,fm.height()*len(lines)+size))
+    if ratio < 1:
+        size *= ratio; font = _font(str(event.get('font_family') or 'Consolas'),size,False); fm = QFontMetricsF(font)
+        cell = max(fm.horizontalAdvance(ch) for ch in 'MW@0123456789')
+    pad = max(3*sf,size*.25); line_h = fm.height()*1.12
+    width = max(map(len,lines))*cell+2*pad; height=len(lines)*line_h+2*pad
+    alpha = event_fade(event,t,start,end)*clamp(float(event.get('opacity',100))/100)
+    p.save()
+    try:
+        p.setOpacity(p.opacity()*alpha)
+        p.translate(w*float(event.get('x',50))/100,h*float(event.get('y',82))/100)
+        p.rotate(float(event.get('rotation',0)))
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing,True)
+        p.fillRect(QRectF(-width/2,-height/2,width,height),color(event.get('terminal_panel_color','#08110A'),clamp(float(event.get('terminal_panel_opacity',72))/100)))
+        p.setFont(font)
+        for j,row in enumerate(cells):
+            y=-height/2+pad+j*line_h+fm.ascent()
+            for i,(ch,live) in enumerate(row):
+                if ch == ' ': continue
+                p.setPen(color(event.get('terminal_edge_color','#A4D83B') if live else event.get('color','#DCEBB4'), .75+.25*flicker if live else 1.))
+                p.drawText(QPointF(-width/2+pad+i*cell,y),ch)
+    finally:
+        p.restore()
+
+
 def _draw_scramble_effect(p: QPainter, w: int, h: int, t: float, event: dict, project: dict):
     """Two-line title or independent digit reels. Same timestamps in preview and export."""
     start = float(event.get('start', 0))
@@ -1316,6 +1385,9 @@ def _draw_event_inner(p: QPainter, w: int, h: int, t: float, event: dict, projec
         return
     if kind == 'Speech Balloon / Callout':
         _draw_speech_balloon(p,w,h,t,event)
+        return
+    if kind == 'Terminal Scramble':
+        _draw_terminal_scramble(p,w,h,t,event,project)
         return
     if kind in ('Scramble Title', 'Rolling Number'):
         _draw_scramble_effect(p,w,h,t,event,project)
