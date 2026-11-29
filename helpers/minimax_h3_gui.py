@@ -1430,7 +1430,8 @@ class MainWindow(QMainWindow):
         self.builder_template_default_applied = False
         self.prompt_webview = None
         self.queue_jobs = []
-        self._next_job_number_value = 1
+        self._next_job_number_value = 1  # stable internal queue ticket for existing integrations
+        self._next_render_number_value = 1
         self.current_job_id = None
         self._termination_action = None
         self._proc_buffer = ""
@@ -2445,7 +2446,7 @@ class MainWindow(QMainWindow):
         footer_layout.addWidget(self.cancel_all_btn)
 
         self.reset_counter_btn = QPushButton("Reset counter")
-        self.reset_counter_btn.setToolTip("Reset the internal queue job counter so the next queued job starts again at Job #1.")
+        self.reset_counter_btn.setToolTip("Reset the render counter so the next new job that actually starts is Job #1.")
         self.reset_counter_btn.clicked.connect(self._reset_queue_counter)
         footer_layout.addWidget(self.reset_counter_btn)
 
@@ -2540,6 +2541,10 @@ class MainWindow(QMainWindow):
                 dep=by_id.get(dep_id)
                 if dep and dep.get("job_number"):
                     job["continue_from_job_number"]=int(dep["job_number"])
+            if dep_id:
+                dep=by_id.get(dep_id)
+                if dep is not None and dep.get("render_number"):
+                    job["continue_from_render_number"] = int(dep["render_number"])
 
     def _take_next_job_number(self):
         self._ensure_queue_job_numbers()
@@ -2547,23 +2552,48 @@ class MainWindow(QMainWindow):
         self._next_job_number_value=number+1
         return number
 
+    def _record_render_start(self, job):
+        """Allocate a permanent display number only after the worker starts.
+
+        job_number remains a stable internal ticket for existing queue adapters;
+        UUIDs continue to identify jobs and their dependencies. A retry of the
+        same job retains its render_number, even after started_at is cleared.
+        """
+        if job.get("render_number"):
+            return
+        job["render_number"] = max(1, int(self._next_render_number_value))
+        self._next_render_number_value = job["render_number"] + 1
+
+    def _migrate_render_numbers(self, data):
+        """Preserve known historical labels; never guess at deleted history."""
+        if "next_render_number" in data:
+            self._next_render_number_value = max(1, int(data["next_render_number"] or 1))
+            return
+        # Legacy counters included queued jobs. Keep their saved baseline (also
+        # respects a previous manual reset) because deleted rows cannot be counted.
+        self._next_render_number_value = max(1, int(data.get("next_job_number") or self._next_job_number_value))
+        for job in self.queue_jobs:
+            if (job.get("started_at") or job.get("state") in ("running", "interrupted", "finished")
+                    or float(job.get("elapsed") or 0) > 0):
+                job["render_number"] = job["job_number"]
+        # Cache only known render numbers, not legacy pending ticket numbers.
+        self._ensure_queue_job_numbers()
+
     def _job_number_text(self, job):
-        try:
-            return f"Job #{int(job.get('job_number'))}"
-        except Exception:
-            return "Job #?"
+        if job.get("render_number"):
+            return f"Job #{int(job['render_number'])}"
+        if job.get("state") in ("pending", "running", "interrupted"):
+            return "Pending" if job.get("state") == "pending" else "Starting"
+        return "Not started"
 
     def _dependency_display(self, job):
         if not job.get("continue_last_result"):
             return "—"
         dep=self._job_by_id(job.get("continue_from_job_id"))
-        dep_number=job.get("continue_from_job_number")
-        if dep_number is None and dep is not None:
-            dep_number=dep.get("job_number")
-        try:
-            label=f"Job #{int(dep_number)}"
-        except Exception:
-            label="previous job"
+        dep_number=job.get("continue_from_render_number")
+        if dep is not None:
+            dep_number=dep.get("render_number")
+        label=f"Job #{int(dep_number)}" if dep_number else "previous job"
 
         if dep is None:
             return f"Missing: {label}"
@@ -2587,7 +2617,7 @@ class MainWindow(QMainWindow):
         dep_id=job.get("continue_from_job_id")
         if dep_id:
             dep=self._job_by_id(dep_id)
-            dep_number=job.get("continue_from_job_number") or (dep.get("job_number") if dep else None)
+            dep_number=dep.get("render_number") if dep is not None else job.get("continue_from_render_number")
             detail=f"Dependency: Job #{dep_number}" if dep_number else "Dependency: previous queue job"
             if dep:
                 detail += f"\nState: {dep.get('state','unknown')}\nExpected output: {dep.get('output','—')}"
@@ -2828,6 +2858,7 @@ class MainWindow(QMainWindow):
         else:
             if job.get("state")=="finished" and Path(job.get("output","")).is_file():
                 play=menu.addAction("Preview image" if job.get("job_type") == "h3_image" else "Play clip")
+                open_output=menu.addAction("Open in output folder")
                 if job.get("job_type") != "h3_image":
                     load_beatsync=menu.addAction("Load in BeatSyncFX")
                     vsr_menu=menu.addMenu("Upscale with NVIDIA VSR")
@@ -2858,12 +2889,29 @@ class MainWindow(QMainWindow):
         elif section=="finished" and 'vsr_actions' in locals() and act in vsr_actions:
             self._queue_vsr_finished_job(job, vsr_actions[act][1], vsr_actions[act][0])
         elif section=="finished" and 'play' in locals() and act==play: self._load_preview(job,autoplay=True)
+        elif section=="finished" and 'open_output' in locals() and act==open_output: self._open_finished_job_output(job)
         elif section=="finished" and 'load_beatsync' in locals() and act==load_beatsync: self._load_finished_job_in_beatsync(job)
         elif section=="finished" and 'delete_disk' in locals() and act==delete_disk: self._delete_job_output(job)
         elif section=="finished" and 'reason' in locals() and act==reason: QMessageBox.information(self,"Job failure / stop reason",job.get("error") or job.get("cancel_reason") or "No detailed reason was recorded.")
         elif section=="finished" and 'remove_history' in locals() and act==remove_history:
             self.queue_jobs=[j for j in self.queue_jobs if j.get("id")!=job.get("id")]
             self._save_queue_state(); self._refresh_queue_views()
+
+    def _open_finished_job_output(self, job):
+        path = Path(str(job.get("output") or ""))
+        if not path.is_file():
+            QMessageBox.warning(self, "Open in output folder", "Output file is no longer on disk.")
+            return
+        path = path.resolve()
+        if os.name == "nt":
+            try:
+                # Open Explorer with this specific job's output selected.
+                subprocess.Popen(f'explorer.exe /select,"{path}"')
+                return
+            except OSError:
+                pass
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent))):
+            QMessageBox.warning(self, "Open in output folder", f"Unable to open the output folder:\n{path.parent}")
 
     def _show_job_info(self, job):
         dlg=QDialog(self); dlg.setWindowTitle("Queue job details"); dlg.resize(760,560); lay=QVBoxLayout(dlg)
@@ -3075,17 +3123,16 @@ class MainWindow(QMainWindow):
         ans = QMessageBox.warning(
             self,
             "Reset queue counter",
-            "This will reset the internal queue counter. Do not use this while a 'continue last result' job is running to avoid mismatch assembly with the previous result(s).",
+            "This resets the render counter to Job #1. Existing job numbers and queue dependencies are kept unchanged. The next new render will use Job #1.",
             QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
         if ans != QMessageBox.StandardButton.Ok:
             return
-        # Counter value 1 means the next newly queued item is displayed as Job #1.
-        # Existing history is intentionally kept as-is. Queue dependencies use UUIDs.
-        self._next_job_number_value = 1
+        # Reset only the visible render counter, not stable adapter tickets.
+        self._next_render_number_value = 1
         self._save_queue_state()
-        self.status.setText("Queue counter reset; next job will be Job #1")
+        self.status.setText("Render counter reset; next new render will be Job #1")
 
     def _clear_finished_jobs(self):
         # Queue-history cleanup only; generated files remain untouched.
@@ -3107,7 +3154,7 @@ class MainWindow(QMainWindow):
         PRESET_DIR.mkdir(parents=True,exist_ok=True)
         try:
             self._ensure_queue_job_numbers()
-            payload=json.dumps({"version":3,"saved_at":time.time(),"next_job_number":self._next_job_number_value,"jobs":self.queue_jobs},indent=2,ensure_ascii=False)
+            payload=json.dumps({"version":4,"saved_at":time.time(),"next_job_number":self._next_job_number_value,"next_render_number":self._next_render_number_value,"jobs":self.queue_jobs},indent=2,ensure_ascii=False)
             tmp=QUEUE_FILE.with_suffix(QUEUE_FILE.suffix+".tmp")
             tmp.write_text(payload,encoding="utf-8")
             os.replace(str(tmp),str(QUEUE_FILE))
@@ -3126,6 +3173,8 @@ class MainWindow(QMainWindow):
             import shutil
             shutil.copy2(str(QUEUE_FILE), str(backup_path))
             self.queue_jobs=list(data["jobs"]); self._next_job_number_value=max(1,int(data.get("next_job_number") or 1))
+            self._ensure_queue_job_numbers()
+            self._migrate_render_numbers(data)
             # Migrate queue entries created before the inference launchers moved into helpers/.
             for j in self.queue_jobs:
                 args=j.get("args")
@@ -3318,7 +3367,7 @@ class MainWindow(QMainWindow):
             if dep_id:
                 dep = self._job_by_id(dep_id)
                 if dep is None:
-                    candidate["state"]="failed"; candidate["phase"]="Failed"; candidate["finished_at"]=time.time(); candidate["error"]=f"Continue dependency Job #{candidate.get('continue_from_job_number') or '?'} no longer exists in the queue history."; queue_changed=True; continue
+                    candidate["state"]="failed"; candidate["phase"]="Failed"; candidate["finished_at"]=time.time(); candidate["error"]=f"Continue dependency {('Job #' + str(candidate['continue_from_render_number'])) if candidate.get('continue_from_render_number') else 'job'} no longer exists in the queue history."; queue_changed=True; continue
                 if dep.get("state") in ("failed","cancelled"):
                     candidate["state"]="failed"; candidate["phase"]="Failed"; candidate["finished_at"]=time.time(); candidate["error"]=f"Dependency {self._job_number_text(dep)} did not finish successfully ({dep.get('state')})."; queue_changed=True; continue
                 if dep.get("state") != "finished":
@@ -3416,6 +3465,13 @@ class MainWindow(QMainWindow):
         self.proc.setProgram(queue_program if queue_program else str(PYTHON))
         self.proc.setArguments(run_args); self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.proc.readyReadStandardOutput.connect(self._process_output); self.proc.finished.connect(self._finished)
+        def record_worker_start():
+            if self.current_job_id != job["id"] or job.get("state") != "running":
+                return
+            self._record_render_start(job)
+            self._save_queue_state()
+            self._refresh_queue_views()
+        self.proc.started.connect(record_worker_start)
         if job.get("job_type") == "timeline_assembly":
             trace_job_number = job.get("job_number")
             def _on_assembly_started():
@@ -3778,21 +3834,7 @@ class MainWindow(QMainWindow):
         ok = (isinstance(command, list) and len(command) >= 2
               and all(isinstance(x, str) and x for x in command)
               and all(any(token in x for x in command) for token in ("{input}", "{output}", "{scale}")))
-        if hasattr(self, "relay_status"):
-            self.relay_status.setText("Configured (not runtime-tested)" if ok else "Not configured")
         return ok
-
-    def _save_relay_command(self):
-        try:
-            cmd = json.loads(self.relay_command_edit.text().strip())
-            if not isinstance(cmd, list) or not all(isinstance(v, str) for v in cmd):
-                raise ValueError("Expected an array of argument strings")
-            path = self._relay_config_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"command": cmd}, indent=2, ensure_ascii=False), encoding="utf-8")
-            self._relay_config_valid()
-        except (ValueError, OSError) as exc:
-            QMessageBox.warning(self, "RelayVSR", f"Command must be a valid JSON array: {exc}")
 
     def _relay_install_status(self):
         py = ROOT / "environments" / "relayvsr" / "Scripts" / "python.exe"
@@ -3804,59 +3846,23 @@ class MainWindow(QMainWindow):
                    (model_root / "diffusion_models" / wan, model_root / "vae" / flash)):
                 models.append(f"x{scale} INT8")
         ready = py.is_file() and inference.is_file() and bool(models)
-        if hasattr(self, "relay_status"):
-            self.relay_status.setText(("Installed: " + ", ".join(models) + " (GPU not yet tested)") if ready else "Native backend / models not installed")
         return ready
 
-    def _relay_install(self):
-        if getattr(self, "_relay_install_proc", None) and self._relay_install_proc.state() != QProcess.ProcessState.NotRunning:
-            return
+    def _relay_install(self, parent=None):
         script = ROOT / "presets" / "extra_env" / "relayvsr_installer.py"
-        if not script.is_file():
-            QMessageBox.warning(self, "RelayVSR", f"Installer missing: {script}")
-            return
-        self._relay_install_proc = QProcess(self)
-        self._relay_install_proc.setWorkingDirectory(str(ROOT))
-        self._relay_install_proc.setProgram(str(PYTHON if PYTHON.is_file() else sys.executable))
-        self._relay_install_proc.setArguments(["-u", str(script), "--models", str(self.relay_model_choice.currentData())])
-        self._relay_install_proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        self.relay_install_progress.setRange(0, 0)
-        self.relay_install_button.setEnabled(False)
-        self._relay_install_proc.readyReadStandardOutput.connect(self._relay_install_output)
-        self._relay_install_proc.finished.connect(self._relay_install_finished)
-        self._relay_install_proc.start()
+        self._run_vsr_maintenance(parent, "Repair RelayVSR (X4 INT8)",
+                                  PYTHON if PYTHON.is_file() else Path(sys.executable),
+                                  script, ["--models", "4"], "relayvsr_install.log")
 
-    def _relay_install_output(self):
-        txt = bytes(self._relay_install_proc.readAllStandardOutput()).decode("utf-8", errors="replace")
-        if not txt: return
-        self.append_log("[RelayVSR] " + txt)
-        log = ROOT / "logs" / "relayvsr_install.log"
-        log.parent.mkdir(parents=True, exist_ok=True)
-        with log.open("a", encoding="utf-8") as file: file.write(txt)
-        match = re.findall(r"STAGE (\d+)/5", txt)
-        if match:
-            self.relay_install_progress.setRange(0,5)
-            self.relay_install_progress.setValue(int(match[-1])-1)
-
-    def _relay_install_finished(self, code, status):
-        self._relay_install_output()
-        self.relay_install_button.setEnabled(True)
-        self.relay_install_progress.setRange(0,5)
-        self.relay_install_progress.setValue(5 if code == 0 else 0)
-        self.relay_command_edit.setText(json.dumps(self._relay_config().get("command", []), ensure_ascii=False))
-        self._relay_install_status()
-        if code != 0:
-            QMessageBox.warning(self, "RelayVSR", "Installation failed. See logs/relayvsr_install.log for details.")
-
-    def _relay_verify(self):
+    def _relay_verify(self, parent=None):
+        parent = parent or self
         if not self._relay_install_status():
-            QMessageBox.warning(self, "RelayVSR", "Environment, backend or model files are missing. Install / Repair first.")
+            QMessageBox.warning(parent, "RelayVSR", "Environment, backend or X4 INT8 model files are missing. Install or repair RelayVSR in Validate install first.")
             return
         py = ROOT / "environments" / "relayvsr" / "Scripts" / "python.exe"
-        check = subprocess.run([str(py), str(ROOT / "runtime" / "relayvsr" / "native_inference.py"), "--verify-imports"],
-              capture_output=True, text=True, timeout=120)
-        message = (check.stdout + check.stderr).strip()
-        QMessageBox.information(self, "RelayVSR Verify" if check.returncode == 0 else "RelayVSR Verify failed", message[-2000:] or "No result")
+        self._run_vsr_maintenance(parent, "Verify RelayVSR", py,
+                                  ROOT / "runtime" / "relayvsr" / "native_inference.py",
+                                  ["--verify-imports"], "relayvsr_verify.log", timeout_ms=120000)
 
     def _vsr_config_path(self):
         return ROOT / "presets" / "setsave" / "maxine_vsr.json"
@@ -3907,48 +3913,153 @@ class MainWindow(QMainWindow):
         env = ROOT / "environments" / "maxine_vfx" / "Scripts" / "python.exe"
         sample = ROOT / "models" / "nvidia_vsr" / "nvidia-vfx-python-samples" / "video_super_resolution.py"
         ready = env.is_file() and sample.is_file()
-        if hasattr(self, "vsr_install_status"):
-            self.vsr_install_status.setText("Python environment and repository detected" if ready else "Installation required")
         return ready
 
-    def _vsr_install(self):
-        if getattr(self, "_vsr_install_proc", None) and self._vsr_install_proc.state() != QProcess.ProcessState.NotRunning:
-            return
-        script = ROOT / "presets" / "extra_env" / "nvidia_vsr_installer.py"
-        if not script.is_file():
-            QMessageBox.warning(self, "NVIDIA VSR", f"Installer missing: {script}")
-            return
-        self._vsr_install_proc = QProcess(self)
-        self._vsr_install_proc.setWorkingDirectory(str(ROOT))
-        self._vsr_install_proc.setProgram(str(PYTHON if PYTHON.is_file() else sys.executable))
-        self._vsr_install_proc.setArguments(["-u", str(script)])
-        self._vsr_install_proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        self.vsr_install_progress.setRange(0, 0)
-        self.vsr_install_button.setEnabled(False)
-        self._vsr_install_proc.readyReadStandardOutput.connect(self._vsr_install_output)
-        self._vsr_install_proc.finished.connect(self._vsr_install_finished)
-        self._vsr_install_proc.start()
+    def _vsr_install(self, parent=None):
+        self._run_vsr_maintenance(parent, "Repair NVIDIA VSR",
+                                  PYTHON if PYTHON.is_file() else Path(sys.executable),
+                                  ROOT / "presets" / "extra_env" / "nvidia_vsr_installer.py",
+                                  [], "nvidia_vsr_install.log")
 
-    def _vsr_install_output(self):
-        txt = bytes(self._vsr_install_proc.readAllStandardOutput()).decode("utf-8", errors="replace")
-        if not txt: return
-        self.append_log("[NVIDIA VSR] " + txt)
-        log = ROOT / "logs" / "nvidia_vsr_install.log"
-        log.parent.mkdir(parents=True, exist_ok=True)
-        with log.open("a", encoding="utf-8") as f: f.write(txt)
-        m = re.findall(r"STAGE (\d+)/5", txt)
-        if m:
-            self.vsr_install_progress.setRange(0, 5)
-            self.vsr_install_progress.setValue(int(m[-1]) - 1)
+    def _run_vsr_maintenance(self, parent, title, python, script, args, log_name, timeout_ms=0):
+        """Run explicit repair/verification from preflight, not the Settings tab."""
+        parent = parent or self
+        if not python.is_file() or not script.is_file():
+            QMessageBox.warning(parent, title, f"Missing maintenance component:\n{python if not python.is_file() else script}")
+            return
 
-    def _vsr_install_finished(self, code, status):
-        self._vsr_install_output()
-        self.vsr_install_button.setEnabled(True)
-        self.vsr_install_progress.setRange(0, 5)
-        self.vsr_install_progress.setValue(5 if code == 0 else 0)
-        self._vsr_install_status()
-        if code != 0:
-            QMessageBox.warning(self, "NVIDIA VSR", "Installation failed. See the Logs tab or logs/nvidia_vsr_install.log.")
+        class MaintenanceDialog(QDialog):
+            running = True
+
+            def reject(self):
+                if not self.running:
+                    super().reject()
+
+            def closeEvent(self, event):
+                if self.running:
+                    event.ignore()
+                else:
+                    super().closeEvent(event)
+
+        dialog = MaintenanceDialog(parent)
+        dialog.setWindowTitle(title)
+        dialog.resize(620, 380)
+        layout = QVBoxLayout(dialog)
+        progress = QProgressBar(dialog)
+        progress.setRange(0, 0)
+        layout.addWidget(progress)
+        details = QPlainTextEdit(dialog)
+        details.setReadOnly(True)
+        details.setMaximumBlockCount(600)
+        layout.addWidget(details)
+        log_path = ROOT / "logs" / log_name
+        note = QLabel(f"Log: logs/{log_name}")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        close = QPushButton("Close", dialog)
+        close.setEnabled(False)
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close)
+        proc = QProcess(dialog)
+        proc.setWorkingDirectory(str(ROOT))
+        proc.setProgram(str(python))
+        proc.setArguments(["-u", str(script), *args])
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        timer = QTimer(dialog)
+        timer.setSingleShot(True)
+        timed_out = False
+        finished = False
+        stage_buffer = ""
+
+        def read_output():
+            nonlocal stage_buffer
+            txt = bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+            if not txt:
+                return
+            details.moveCursor(QTextCursor.MoveOperation.End)
+            details.insertPlainText(txt)
+            details.ensureCursorVisible()
+            self.append_log(f"[{title}] " + txt)
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                with log_path.open("a", encoding="utf-8") as file:
+                    file.write(txt)
+            except OSError as exc:
+                note.setText(f"Cannot write maintenance log: {exc}")
+            matches = re.findall(r"STAGE (\d+)/5", stage_buffer + txt)
+            stage_buffer = (stage_buffer + txt)[-30:]
+            if matches:
+                progress.setRange(0, 5)
+                progress.setValue(max(0, min(5, int(matches[-1]) - 1)))
+
+        def complete(code, status=None):
+            nonlocal finished
+            if finished:
+                return
+            finished = True
+            timer.stop()
+            read_output()
+            ok = code == 0 and not timed_out and status == QProcess.ExitStatus.NormalExit
+            progress.setRange(0, 5)
+            progress.setValue(5 if ok else 0)
+            result = "Completed successfully." if ok else ("Verification timed out." if timed_out else f"Failed (exit code {code}).")
+            details.appendPlainText("\n" + result)
+            note.setText(result + f" See logs/{log_name}. Recheck installation after a repair.")
+            dialog.running = False
+            close.setEnabled(True)
+
+        def on_error(error):
+            if error == QProcess.ProcessError.FailedToStart:
+                details.appendPlainText(proc.errorString())
+                complete(-1)
+
+        def on_timeout():
+            nonlocal timed_out
+            timed_out = True
+            proc.kill()
+
+        proc.readyReadStandardOutput.connect(read_output)
+        proc.finished.connect(complete)
+        proc.errorOccurred.connect(on_error)
+        timer.timeout.connect(on_timeout)
+        def start():
+            proc.start()
+            if timeout_ms and not finished:
+                timer.start(timeout_ms)
+        QTimer.singleShot(0, start)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _add_vsr_preflight_maintenance(self, dialog):
+        """Keep optional repair/verification next to the existing install actions."""
+        group = QGroupBox("VSR maintenance", dialog)
+        layout = QVBoxLayout(group)
+        note = QLabel("Use the installation list above for missing components. These actions repair an existing installation or check RelayVSR imports.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        row = QHBoxLayout()
+        for label, action in (("Repair NVIDIA VSR", self._vsr_install),
+                              ("Repair RelayVSR", self._relay_install),
+                              ("Verify RelayVSR", self._relay_verify)):
+            button = QPushButton(label, group)
+            button.clicked.connect(lambda _checked=False, fn=action: self._run_preflight_vsr_action(dialog, fn))
+            row.addWidget(button)
+        layout.addLayout(row)
+        outer = dialog.layout()
+        if isinstance(outer, QVBoxLayout):
+            # Keep the original Recheck / Run selected actions / Close footer last.
+            outer.insertWidget(max(0, outer.count() - 1), group)
+        elif outer is not None:
+            outer.addWidget(group)
+        else:
+            group.deleteLater()
+
+    def _run_preflight_vsr_action(self, dialog, action):
+        # Avoid launching another installer while preflight owns a live process.
+        if any(p.state() != QProcess.ProcessState.NotRunning for p in dialog.findChildren(QProcess)):
+            QMessageBox.information(dialog, "VSR maintenance", "Finish the current installation action first.")
+            return
+        action(dialog)
 
     def _queue_vsr_finished_job(self, source_job, scale, engine="nvidia_vsr"):
         source = Path(str(source_job.get("output") or ""))
@@ -3978,13 +4089,13 @@ class MainWindow(QMainWindow):
             return False
         if engine == "relayvsr":
             if not self._relay_install_status():
-                self._generation_notice("information", "RelayVSR", "The X4 INT8 model and Flash VAE are required for X1, X2, X3 and X4 outputs. Install / Repair RelayVSR first.")
+                self._generation_notice("information", "RelayVSR", "The X4 INT8 model and Flash VAE are required for X1, X2, X3 and X4 outputs. Open Validate install to install or repair RelayVSR.")
                 return False
             if not self._relay_config_valid():
-                self._generation_notice("information", "RelayVSR", "Install / Repair RelayVSR in Settings first (or configure a working custom runner command).")
+                self._generation_notice("information", "RelayVSR", "RelayVSR runner configuration is missing or invalid. Open Validate install to repair RelayVSR.")
                 return False
         elif not self._vsr_install_status():
-            self._generation_notice("information", "NVIDIA VSR", "Install NVIDIA VSR from Settings before upscaling clips.")
+            self._generation_notice("information", "NVIDIA VSR", "Open Validate install to install NVIDIA VSR before upscaling clips.")
             return False
         ffmpeg = ROOT / "presets" / "bin" / "ffmpeg.exe"
         ffprobe = ROOT / "presets" / "bin" / "ffprobe.exe"
@@ -5820,14 +5931,8 @@ class MainWindow(QMainWindow):
         )
         v.addWidget(self.auto_update_enabled)
 
-        vsrg = QGroupBox("NVIDIA VSR upscaler")
+        vsrg = QGroupBox("VSR upscalers")
         vsrf = QFormLayout(vsrg)
-        self.vsr_install_status = QLabel("Checking installation...")
-        self.vsr_install_progress = QProgressBar()
-        self.vsr_install_progress.setRange(0, 5)
-        self.vsr_install_progress.setValue(0)
-        self.vsr_install_button = QPushButton("Install / Repair NVIDIA VSR")
-        self.vsr_install_button.clicked.connect(self._vsr_install)
         self.vsr_strength_combo = QComboBox()
         for label, value in (("Medium", 0.5), ("Normal", 0.75), ("High", 1.0)):
             self.vsr_strength_combo.addItem(label, value)
@@ -5836,47 +5941,16 @@ class MainWindow(QMainWindow):
         self.vsr_strength_combo.currentIndexChanged.connect(self._save_vsr_strength)
         self.vsr_strength_combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.vsr_strength_combo.wheelEvent = lambda event: event.ignore()
-        vsrf.addRow("Installation", self.vsr_install_status)
-        vsrf.addRow(self.vsr_install_progress)
-        vsrf.addRow(self.vsr_install_button)
-        vsrf.addRow("AI strength", self.vsr_strength_combo)
-        self.vsr_unblur_toggle = QCheckBox("2nd pass to unblur upscaled result.")
+        vsrf.addRow("NVIDIA VSR AI strength", self.vsr_strength_combo)
+        self.vsr_unblur_toggle = QCheckBox("2nd pass to unblur NVIDIA VSR result")
         self.vsr_unblur_toggle.setChecked(self._vsr_unblur_enabled())
         self.vsr_unblur_toggle.toggled.connect(self._save_vsr_unblur)
         vsrf.addRow(self.vsr_unblur_toggle)
-        note = QLabel("Quality is fixed to ULTRA. Progress details are written to logs/nvidia_vsr_install.log. NVIDIA's SDK components may require additional licensed installation.")
-        note.setWordWrap(True)
-        vsrf.addRow(note)
+        self.vsr_strength_combo.setToolTip("NVIDIA VSR quality is fixed to ULTRA.")
+        relay_info = QLabel("RelayVSR: X4 INT8 (X1–X4 output; no additional settings).")
+        relay_info.setWordWrap(True)
+        vsrf.addRow(relay_info)
         v.addWidget(vsrg)
-        self._vsr_install_status()
-
-        relay_group = QGroupBox("RelayVSR")
-        relay_form = QFormLayout(relay_group)
-        relay_info = QLabel("Slower than NVIDIA VSR, but can restore more detail.")
-        relay_form.addRow(relay_info)
-        self.relay_model_choice = QComboBox()
-        self.relay_model_choice.addItem("X4 INT8", "4")
-        self.relay_model_choice.setToolTip("One model supports X1, X2, X3 and X4 output.")
-        relay_form.addRow("Model", self.relay_model_choice)
-        self.relay_install_button = QPushButton("Install / Repair RelayVSR")
-        self.relay_install_button.clicked.connect(self._relay_install)
-        relay_form.addRow(self.relay_install_button)
-        self.relay_verify_button = QPushButton("Verify RelayVSR")
-        self.relay_verify_button.clicked.connect(self._relay_verify)
-        relay_form.addRow(self.relay_verify_button)
-        self.relay_install_progress = QProgressBar()
-        self.relay_install_progress.setRange(0, 5)
-        self.relay_install_progress.setValue(0)
-        relay_form.addRow(self.relay_install_progress)
-        self.relay_command_edit = QLineEdit()
-        self.relay_command_edit.setPlaceholderText('["C:/path/to/python.exe", "C:/path/to/inference.py", "--input", "{input}", "--output", "{output}", "--scale", "{scale}"]')
-        self.relay_command_edit.setText(json.dumps(self._relay_config().get("command", []), ensure_ascii=False))
-        self.relay_command_edit.editingFinished.connect(self._save_relay_command)
-        relay_form.addRow("Backend command (JSON)", self.relay_command_edit)
-        self.relay_status = QLabel()
-        relay_form.addRow("Configuration", self.relay_status)
-        self._relay_install_status()
-        v.addWidget(relay_group)
 
         tg = QGroupBox("Telegram remote control")
         tf = QFormLayout(tg)
@@ -5981,8 +6055,6 @@ class MainWindow(QMainWindow):
         v.addWidget(models)
 
         vg = QGroupBox("VRAM Lab / Manager"); vf = QFormLayout(vg)
-        vnote = QLabel("Automatic mode uses VRAM management when needed,leave all settings on default unless when testing or when offloading doesn't work correct with your gpu.")
-        vnote.setWordWrap(True); vf.addRow(vnote)
         self.vram_manager_enabled = QCheckBox("Enable VRAM Manager protection")
         self.vram_manager_enabled.setChecked(True)
         self.vram_manager_enabled.setToolTip("Master switch for MiniMax-aware VRAM protection. With Automatic bypass enabled below, the manager is only injected when the current job is estimated not to fit the detected GPU's available dedicated VRAM.")
@@ -6000,68 +6072,84 @@ class MainWindow(QMainWindow):
         self.vram_residency_engine.setToolTip("Static partial uses GrizzlyMax residency control. DynamicVRAM uses Comfy VBAR for diffusion only (experimental).")
         vf.addRow("Residency engine", self.vram_residency_engine)
 
+        self.vram_advanced_toggle = QPushButton("▸ Advanced VRAM management")
+        self.vram_advanced_toggle.setCheckable(True)
+        self.vram_advanced_toggle.setChecked(False)
+        self.vram_advanced_toggle.setToolTip("Show or hide detailed VRAM tuning. Hiding these settings does not disable them.")
+        vf.addRow(self.vram_advanced_toggle)
+        self.vram_advanced_content = QWidget(vg)
+        avf = QFormLayout(self.vram_advanced_content)
+        avf.setContentsMargins(0, 4, 0, 0)
+        vnote = QLabel("Automatic mode uses VRAM management when needed. Leave these settings at their defaults unless testing or troubleshooting offloading on your GPU.")
+        vnote.setWordWrap(True)
+        avf.addRow(vnote)
         self.vram_runtime_free = QDoubleSpinBox(); self.vram_runtime_free.setRange(0.10, 8.0); self.vram_runtime_free.setDecimals(2); self.vram_runtime_free.setSingleStep(0.10); self.vram_runtime_free.setValue(0.50); self.vram_runtime_free.setSuffix(" GB")
         self.vram_runtime_free.setToolTip("Hard safety floor. If CUDA free memory drops below this, the manager asks Comfy to evict model weights. 0.50 GB is the aggressive stock-model starting point; Hybrid mode automatically raises values below 1.50 GB to 1.50 GB.")
-        vf.addRow("Runtime minimum free", self.vram_runtime_free)
+        avf.addRow("Runtime minimum free", self.vram_runtime_free)
 
         self.vram_text_headroom = QDoubleSpinBox(); self.vram_text_headroom.setRange(0.10, 16.0); self.vram_text_headroom.setDecimals(2); self.vram_text_headroom.setSingleStep(0.25); self.vram_text_headroom.setValue(1.0); self.vram_text_headroom.setSuffix(" GB")
         self.vram_text_headroom.setToolTip("Free VRAM target while Qwen/text-encoder weights are first admitted. Increase this first for 12-16 GB cards if prompt encoding spills.")
-        vf.addRow("Text encoder load headroom", self.vram_text_headroom)
+        avf.addRow("Text encoder load headroom", self.vram_text_headroom)
 
         self.vram_diffusion_headroom = QDoubleSpinBox(); self.vram_diffusion_headroom.setRange(0.10, 16.0); self.vram_diffusion_headroom.setDecimals(2); self.vram_diffusion_headroom.setSingleStep(0.25); self.vram_diffusion_headroom.setValue(1.0); self.vram_diffusion_headroom.setSuffix(" GB")
         self.vram_diffusion_headroom.setToolTip("Free VRAM target when MiniMax diffusion weights are first loaded. This room is for the first-step activations. Once sampling runs, Runtime minimum free becomes the floor.")
-        vf.addRow("Diffusion load headroom", self.vram_diffusion_headroom)
+        avf.addRow("Diffusion load headroom", self.vram_diffusion_headroom)
 
         self.vram_offload_chunk = QSpinBox(); self.vram_offload_chunk.setRange(64, 4096); self.vram_offload_chunk.setSingleStep(64); self.vram_offload_chunk.setValue(512); self.vram_offload_chunk.setSuffix(" MB")
         self.vram_offload_chunk.setToolTip("Closest MiniMax equivalent to an offload block-size tuning knob. When headroom is breached, it will evict evict at least this much eligible model weight. Smaller = finer control; larger = fewer transfers but more VRAM released at once.")
-        vf.addRow("Offload chunk", self.vram_offload_chunk)
+        avf.addRow("Offload chunk", self.vram_offload_chunk)
 
 
         self.vram_residency_fill = QCheckBox("Fill unused dedicated VRAM with model weights")
         self.vram_residency_fill.setChecked(False)
         self.vram_residency_fill.setToolTip("Optional post-warm-up fill. With Static partial, Comfy already loads a larger initial resident weight set; this can use any remaining safe headroom. With DynamicVRAM this is retained mainly for comparison.")
-        vf.addRow(self.vram_residency_fill)
+        avf.addRow(self.vram_residency_fill)
 
         self.vram_residency_target_free = QDoubleSpinBox(); self.vram_residency_target_free.setRange(0.10, 8.0); self.vram_residency_target_free.setDecimals(2); self.vram_residency_target_free.setSingleStep(0.10); self.vram_residency_target_free.setValue(0.50); self.vram_residency_target_free.setSuffix(" GB")
         self.vram_residency_target_free.setToolTip("How much dedicated CUDA VRAM V2 tries to leave free while pulling offloaded diffusion weights back onto the GPU. Increase this if a resolution becomes unstable; lower it to search the 3090 limit.")
-        vf.addRow("Residency target free", self.vram_residency_target_free)
+        avf.addRow("Residency target free", self.vram_residency_target_free)
 
         self.vram_residency_warmup = QSpinBox(); self.vram_residency_warmup.setRange(0, 50); self.vram_residency_warmup.setValue(2)
         self.vram_residency_warmup.setToolTip("Number of full DiT blocks allowed to run before V2 starts filling spare VRAM. This avoids filling the card before the first 1080p activation/workspace footprint is known.")
-        vf.addRow("Residency warm-up blocks", self.vram_residency_warmup)
+        avf.addRow("Residency warm-up blocks", self.vram_residency_warmup)
 
         self.vram_residency_refill_interval = QSpinBox(); self.vram_residency_refill_interval.setRange(1, 50); self.vram_residency_refill_interval.setValue(1)
         self.vram_residency_refill_interval.setToolTip("After warm-up, retry residency fill every N DiT blocks. 1 reacts fastest; larger values reduce residency adjustments.")
-        vf.addRow("Residency refill every N blocks", self.vram_residency_refill_interval)
+        avf.addRow("Residency refill every N blocks", self.vram_residency_refill_interval)
 
         self.vram_max_weights = QDoubleSpinBox(); self.vram_max_weights.setRange(0.0, 48.0); self.vram_max_weights.setDecimals(2); self.vram_max_weights.setSingleStep(0.25); self.vram_max_weights.setValue(0.0); self.vram_max_weights.setSuffix(" GB")
         self.vram_max_weights.setSpecialValueText("Auto")
         self.vram_max_weights.setToolTip("0/Auto = no fixed cap; headroom controls residency. Set a value to cap resident model-weight memory, useful when developing 12 GB profiles.")
-        vf.addRow("Max resident model weights", self.vram_max_weights)
+        avf.addRow("Max resident model weights", self.vram_max_weights)
 
         self.vram_block_interval = QSpinBox(); self.vram_block_interval.setRange(1, 32); self.vram_block_interval.setValue(1)
         self.vram_block_interval.setToolTip("Check VRAM every N Qwen/DiT blocks. 1 reacts fastest. Larger values reduce tiny monitoring overhead but allow larger short-lived peaks.")
-        vf.addRow("Check every N blocks", self.vram_block_interval)
+        avf.addRow("Check every N blocks", self.vram_block_interval)
 
         self.vram_async_streams = QSpinBox(); self.vram_async_streams.setRange(0, 8); self.vram_async_streams.setValue(2)
         self.vram_async_streams.setToolTip("Comfy async weight-offload streams. 2 is its normal NVIDIA default. 0 disables async offload; more is not always faster.")
-        vf.addRow("Async offload streams", self.vram_async_streams)
+        avf.addRow("Async offload streams", self.vram_async_streams)
 
         self.vram_video_vae_reserve = QDoubleSpinBox(); self.vram_video_vae_reserve.setRange(0.10, 16.0); self.vram_video_vae_reserve.setDecimals(2); self.vram_video_vae_reserve.setSingleStep(0.25); self.vram_video_vae_reserve.setValue(2.0); self.vram_video_vae_reserve.setSuffix(" GB")
         self.vram_video_vae_reserve.setToolTip("Reserve passed to the isolated video-VAE worker. Fresh-install default is 2 GB.")
-        vf.addRow("Video VAE reserve", self.vram_video_vae_reserve)
+        avf.addRow("Video VAE reserve", self.vram_video_vae_reserve)
 
         self.vram_video_vae_tile_size = QSpinBox(); self.vram_video_vae_tile_size.setRange(128, 1024); self.vram_video_vae_tile_size.setSingleStep(32); self.vram_video_vae_tile_size.setValue(256); self.vram_video_vae_tile_size.setSuffix(" px")
         self.vram_video_vae_tile_size.setToolTip("MiniMax video-VAE spatial tile size. Safe/current default is 256 px. Larger tiles may decode faster but use more VRAM. Test carefully for OOMs and visible tile seams.")
-        vf.addRow("Video VAE tile size", self.vram_video_vae_tile_size)
+        avf.addRow("Video VAE tile size", self.vram_video_vae_tile_size)
 
         self.vram_video_vae_tile_overlap = QSpinBox(); self.vram_video_vae_tile_overlap.setRange(0, 512); self.vram_video_vae_tile_overlap.setSingleStep(32); self.vram_video_vae_tile_overlap.setValue(64); self.vram_video_vae_tile_overlap.setSuffix(" px")
         self.vram_video_vae_tile_overlap.setToolTip("Overlap between MiniMax video-VAE spatial tiles. Default: 64 px. Increase it only if visible tile boundaries appear in the final MP4. Overlap must stay smaller than tile size.")
-        vf.addRow("Video VAE tile overlap", self.vram_video_vae_tile_overlap)
+        avf.addRow("Video VAE tile overlap", self.vram_video_vae_tile_overlap)
 
         self.vram_audio_vae_reserve = QDoubleSpinBox(); self.vram_audio_vae_reserve.setRange(0.10, 16.0); self.vram_audio_vae_reserve.setDecimals(2); self.vram_audio_vae_reserve.setSingleStep(0.25); self.vram_audio_vae_reserve.setValue(1.0); self.vram_audio_vae_reserve.setSuffix(" GB")
         self.vram_audio_vae_reserve.setToolTip("Reserve passed to the isolated audio-VAE worker. Fresh-install default is 1 GB.")
-        vf.addRow("Audio VAE reserve", self.vram_audio_vae_reserve)
+        avf.addRow("Audio VAE reserve", self.vram_audio_vae_reserve)
+
+        vf.addRow(self.vram_advanced_content)
+        self.vram_advanced_content.hide()
+        self.vram_advanced_toggle.toggled.connect(self._set_vram_advanced_expanded)
+        self.vram_advanced_toggle.clicked.connect(lambda _checked: self.save_last())
 
         v.addWidget(vg)
 
@@ -6105,6 +6193,11 @@ class MainWindow(QMainWindow):
         v.addStretch(1)
         index = self.tabs.addTab(self._scroll_page(body), "Settings")
         self.tabs.tabBar().setTabData(index, "settings")
+
+    def _set_vram_advanced_expanded(self, expanded):
+        self.vram_advanced_toggle.setText(("▾ " if expanded else "▸ ") + "Advanced VRAM management")
+        self.vram_advanced_content.setVisible(bool(expanded))
+        self._schedule_layout_refresh()
 
     def _adopt_global_preview_pane(self):
         """Move the one real preview/player into the application-wide splitter."""
@@ -6534,7 +6627,8 @@ class MainWindow(QMainWindow):
         job = job or {}
         lines = []
         lines.append("=== QUEUE JOB DEBUG SNAPSHOT ===")
-        lines.append(f"Job #{job.get('job_number') or '?'} | state={job.get('state') or 'pending'} | mode={job.get('mode_name') or job.get('mode') or '?'}")
+        lines.append(f"{self._job_number_text(job)} | state={job.get('state') or 'pending'} | mode={job.get('mode_name') or job.get('mode') or '?'}")
+        lines.append(f"Internal queue ticket: {job.get('job_number') or '?'} | UUID: {job.get('id') or '?'}")
         lines.append(f"Output: {job.get('output') or ''}")
         if job.get('timeline_clip_name'):
             lines.append(f"Timeline clip: {job.get('timeline_clip_name')} (index {int(job.get('timeline_clip_index') or 0) + 1})")
@@ -6569,8 +6663,8 @@ class MainWindow(QMainWindow):
             lines.append(f"manual_continue_video: {job.get('manual_continue_video')}")
         if job.get('resolved_continue_source'):
             lines.append(f"resolved_continue_source: {job.get('resolved_continue_source')}")
-        if job.get('continue_from_job_number'):
-            lines.append(f"continue_from_job_number: {job.get('continue_from_job_number')}")
+        if job.get('continue_from_render_number'):
+            lines.append(f"continue_from_render_number: {job.get('continue_from_render_number')}")
         if job.get('continue_context_frames') not in (None, ''):
             lines.append(f"continue_context_frames: {job.get('continue_context_frames')}")
         lines.append("")
@@ -7527,11 +7621,15 @@ class MainWindow(QMainWindow):
         PRESET_DIR.mkdir(parents=True, exist_ok=True)
         data = self.settings_dict()
         data["tab_order"] = self._current_tab_order()
+        data["vram_advanced_expanded"] = self.vram_advanced_toggle.isChecked()
         (PRESET_DIR / "minimax_h3_gui_last.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
     def load_last(self):
         p = PRESET_DIR / "minimax_h3_gui_last.json"
         if p.is_file():
-            try: self.apply_settings(json.loads(p.read_text(encoding="utf-8")))
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                self.vram_advanced_toggle.setChecked(data.get("vram_advanced_expanded", False) is True)
+                self.apply_settings(data)
             except Exception: pass
     def save_named(self):
         name = self.preset_name.text().strip()
@@ -7948,6 +8046,7 @@ exit /b %RC%
                     self.image_widget.save_timer.stop()
                     self.image_widget.save()
                 dialog = PreflightDialog(self)
+                self._add_vsr_preflight_maintenance(dialog)
                 dialog.exec()
                 if self.image_widget is not None: self.image_widget.reload_install_settings()
             except Exception as exc:
@@ -8448,7 +8547,7 @@ exit /b %RC%
 
     @staticmethod
     def _codex_job_summary(job):
-        keys = ("id", "job_number", "job_type", "state", "phase", "output", "mode_name",
+        keys = ("id", "job_number", "render_number", "job_type", "state", "phase", "output", "mode_name",
                 "resolution", "frames", "steps", "seed", "actual_seed", "progress", "error", "continue_from_job_id", "vsr_after_job_id")
         return {key:job.get(key) for key in keys}
 
@@ -8986,7 +9085,7 @@ exit /b %RC%
                     play_finished_job = job
                 if job.get("telegram_chat_id") and hasattr(self, "telegram_send_results") and self.telegram_send_results.isChecked():
                     if self.telegram_remote is not None:
-                        self.telegram_remote.send_result(str(job.get("telegram_chat_id")), str(job.get("output", "")), f"GrizzlyMax Job #{job.get('job_number','?')} finished • {job.get('resolution','')}")
+                        self.telegram_remote.send_result(str(job.get("telegram_chat_id")), str(job.get("output", "")), f"GrizzlyMax {self._job_number_text(job)} finished • {job.get('resolution','')}")
             else:
                 job["state"]="failed"; job["error"]=self._extract_failure_reason(job,code); job["phase"]="Failed"
                 if job.get("job_type") == "timeline_assembly" and getattr(self, "timeline_widget", None) is not None:
@@ -9171,21 +9270,21 @@ exit /b %RC%
                 for j in jobs:
                     pct = j.get("progress")
                     progress = f" • {pct:.0f}%" if isinstance(pct, (int, float)) else ""
-                    lines.append(f"• Job #{j.get('job_number','?')} {j.get('mode_name','MiniMax H3')} • {j.get('resolution','')} • {j.get('phase','')}{progress}")
+                    lines.append(f"• {self._job_number_text(j)} {j.get('mode_name','MiniMax H3')} • {j.get('resolution','')} • {j.get('phase','')}{progress}")
         return "\n".join(lines)
 
     def _telegram_cancel_current(self):
         running = next((j for j in self.queue_jobs if j.get("state") == "running"), None)
         if running is not None and self.proc and self.proc.state() != QProcess.ProcessState.NotRunning:
-            number = running.get("job_number", "?")
+            label = self._job_number_text(running)
             self._stop_running_job("cancel")
-            return f"Cancel requested for running GrizzlyMax Job #{number}."
+            return f"Cancel requested for running GrizzlyMax {label}."
         pending = next((j for j in self.queue_jobs if j.get("state") == "pending"), None)
         if pending is not None:
             pending["state"] = "cancelled"; pending["finished_at"] = time.time(); pending["phase"] = "Cancelled"
             pending["error"] = "Cancelled from Telegram before start."
             self._save_queue_state(); self._refresh_queue_views()
-            return f"Cancelled pending GrizzlyMax Job #{pending.get('job_number','?')}."
+            return "Cancelled pending GrizzlyMax job."
         return "There is no running or pending GrizzlyMax job to cancel."
 
     def _telegram_last_result(self):
@@ -9297,7 +9396,7 @@ exit /b %RC%
             self._save_queue_state(); self._refresh_queue_views()
             job_frames = int(job.get("frames") or 0)
             duration_text = f" • {job_frames / 24.0:.3f}s / {job_frames} frames" if job_frames else ""
-            return True, (f"Added GrizzlyMax Job #{job.get('job_number','?')} to the internal queue.\n"
+            return True, (f"Added GrizzlyMax job to the internal queue ({self._job_number_text(job)}).\n"
                           f"{job.get('mode_name','MiniMax H3')} • {job.get('resolution','')}{duration_text} • {job.get('steps','?')} steps • seed {job.get('seed','?')}"), job
         except Exception as exc:
             return False, f"Could not queue Telegram generation: {exc}", None
