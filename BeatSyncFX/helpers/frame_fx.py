@@ -71,16 +71,21 @@ def draw_frame(p, w, h, t, event, kind):
         else:line(0,-b,0,b)
     elif kind=='Scrolling Ticker':
         # Clip ticker to the selected width; local elapsed controls phase regardless of preview order.
-        p.setClipRect(QRectF(-a,-max(15,hh*.07),ww,max(30,hh*.14)))
         message=str(event.get('text','SYSTEM READY    •    STATUS ACTIVE'))
         font=QFont(str(event.get('font_family','Arial')))
         font.setPixelSize(max(10,int(float(event.get('font_size',24))*s)))
         p.setFont(font); fm=p.fontMetrics()
+        # Reserve the complete font line, including descenders, before clipping.
+        # Keep the horizontal mask so scrolling text cannot spill into adjacent layers.
+        padding=max(2.,2*s)
+        clip_height=max(30.,hh*.14,fm.height()+padding*2)
+        p.setClipRect(QRectF(-a,-clip_height/2,ww,clip_height),Qt.ClipOperation.IntersectClip)
+        baseline=(fm.ascent()-fm.descent())/2
         full='   ✦   '.join([message]*4)+'   ✦   '
         span=max(1,fm.horizontalAdvance(full))
         x=a-(elapsed*max(20,120*s))%span
-        p.drawText(QPointF(x, fm.ascent()/2),full)
-        p.drawText(QPointF(x+span, fm.ascent()/2),full)
+        p.drawText(QPointF(x, baseline),full)
+        p.drawText(QPointF(x+span, baseline),full)
     elif kind=='Corner Label':
         line(-a,-b,-a+ww*.16,-b);line(-a,-b,-a,-b+hh*.12)
         font=QFont(str(event.get('font_family','Arial')))

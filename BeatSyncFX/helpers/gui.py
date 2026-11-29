@@ -23,7 +23,7 @@ from .core import (ROOT, new_project, load_project, save_project, load_settings,
                   save_settings, save_effects_template, load_effects_template, locate_ffmpeg, ffmpeg_default_directory, probe_video, snap_beat, split_lyrics,
                   import_slopcore_words, import_whisper_json, import_subtitles, import_beatmap)
 from .paint import paint_effects, MOTION_STUDIO_STYLES, BEAT_EFFECTS
-from .video_distortion import apply_video_effects, needs_video, preview_stutter
+from .video_distortion import apply_video_effects, needs_video, preview_stutter, VIDEO_EFFECTS
 from .motion_math import ENTRIES, EXITS
 from .media_layers import VideoFrames, is_video, media_duration
 from .workers import BeatWorker, WhisperWorker, WhisperCppWorker, RenderWorker, MultibandWorker
@@ -1370,7 +1370,9 @@ class MainWindow(QMainWindow):
           'Heartbeat', 'Kinetic Grid')),
         ('Visual & Glitch', '#D7A35A', ('Glitch', 'Particle Spray', 'Neon Rings',
           'Lightning Bolts', 'Glitch Blocks', 'Film Burn', 'Starfield Rush',
-          'Halftone Burst', 'Warning Stripes', *('Beat: '+name for name in BEAT_EFFECTS))),
+          'Halftone Burst', 'Warning Stripes',
+          *('Beat: '+name for name in BEAT_EFFECTS if name not in VIDEO_EFFECTS))),
+        ('Footage Distortion', '#E58F8F', tuple('Beat: '+name for name in VIDEO_EFFECTS)),
         ('Tracking & HUD', '#75AADB', ('Radar Sweep', 'Speedometer HUD', 'Warning Meter',
           'Scanning HUD', 'Linked Callout', 'Data Card', 'Analysis Panel / Counter',
           'Planar Overlay', 'Clock')),
