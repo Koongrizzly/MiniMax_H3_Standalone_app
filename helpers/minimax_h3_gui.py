@@ -214,7 +214,7 @@ QUEUE_FILE = PRESET_DIR / "minimax_h3_queue.json"
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from runtime.ffmpeg_tools import BIN_DIR as FFMPEG_BIN_DIR, tool_path as ffmpeg_tool_path, tools_ready as ffmpeg_tools_ready
+from runtime.ffmpeg_tools import BIN_DIR as FFMPEG_BIN_DIR, tool_path as ffmpeg_tool_path, tools_ready as ffmpeg_tools_ready, bundle_current as ffmpeg_bundle_current
 
 
 def _hud_color(value, yellow_at=None, orange_at=None, red_at=None):
@@ -1582,8 +1582,8 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.append_log(f"[Codex] Bridge startup failed: {exc}\n")
         QTimer.singleShot(300, lambda: self.validate_install(interactive=False))
+        QTimer.singleShot(100, self._ensure_ffmpeg_async)
         QTimer.singleShot(700, self._recover_interrupted_job)
-        QTimer.singleShot(1000, self._ensure_ffmpeg_async)
         QTimer.singleShot(10000, self._startup_update_check)
 
     def _scroll_page(self, content: QWidget) -> QScrollArea:
@@ -3406,6 +3406,10 @@ class MainWindow(QMainWindow):
         self._save_queue_state()
 
     def _recover_interrupted_job(self):
+        if self._ffmpeg_setup_proc is not None:
+            self._ffmpeg_recovery_deferred = True
+            return
+        self._ffmpeg_recovery_deferred = False
         interrupted=[j for j in self.queue_jobs if j.get("state")=="interrupted"]
         if interrupted:
             job=interrupted[-1]
@@ -3419,15 +3423,18 @@ class MainWindow(QMainWindow):
             self._save_queue_state(); self._refresh_queue_views()
         self._start_next_pending()
 
-    def _ensure_ffmpeg_async(self):
+    def _ensure_ffmpeg_async(self, force=False):
         """Install/verify the app-local FFmpeg toolset without blocking the GUI."""
-        if ffmpeg_tools_ready():
+        if self.proc and self.proc.state() != QProcess.ProcessState.NotRunning:
+            return False
+        if not force and ffmpeg_tools_ready() and (ffmpeg_bundle_current() or getattr(self, "_ffmpeg_migration_attempted", False)):
             return True
         if self._ffmpeg_setup_proc and self._ffmpeg_setup_proc.state() != QProcess.ProcessState.NotRunning:
             return False
         if not PYTHON.is_file():
             return False
 
+        self._ffmpeg_migration_attempted = True
         FFMPEG_BIN_DIR.mkdir(parents=True, exist_ok=True)
         self._ffmpeg_setup_output = ""
         self._ffmpeg_setup_status = "Preparing local FFmpeg tools…"
@@ -3437,20 +3444,21 @@ class MainWindow(QMainWindow):
         popup = QMessageBox(self)
         popup.setWindowTitle("Preparing FFmpeg tools")
         popup.setIcon(QMessageBox.Icon.Information)
-        popup.setText("MiniMax H3 needs its local FFmpeg tools.")
+        popup.setText("Preparing the NVENC-compatible FFmpeg bundle.")
         popup.setInformativeText(
             "Downloading and preparing ffmpeg.exe, ffprobe.exe and ffplay.exe in:\n"
-            f"{FFMPEG_BIN_DIR}\n\nYou can close this message; setup will continue in the background."
+            f"{FFMPEG_BIN_DIR}\n\nPlease leave this window open until setup completes."
         )
         popup.setStandardButtons(QMessageBox.StandardButton.Close)
-        popup.setModal(False)
+        popup.setModal(True)
+        popup.button(QMessageBox.StandardButton.Close).setEnabled(False)
         popup.show()
         self._ffmpeg_setup_popup = popup
 
         proc = QProcess(self)
         proc.setWorkingDirectory(str(ROOT))
         proc.setProgram(str(PYTHON))
-        proc.setArguments(["-m", "runtime.ensure_ffmpeg"])
+        proc.setArguments(["-m", "runtime.ensure_ffmpeg"] + (["--force"] if force else []))
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self._ffmpeg_setup_proc = proc
 
@@ -3474,14 +3482,16 @@ class MainWindow(QMainWindow):
                 self._refresh_queue_views()
             if lines and self._ffmpeg_setup_popup is popup and popup.isVisible():
                 popup.setInformativeText(
-                    "Installing the local FFmpeg tools in presets\bin. You can close this message; setup continues.\n\n"
+                    "Installing the local FFmpeg tools in presets/bin. Please leave this window open until setup completes.\n\n"
                     + lines[-1]
                 )
 
         def setup_done(code, status):
             read_setup_output()
             ready = ffmpeg_tools_ready()
-            if ready:
+            success = code == 0 and status == QProcess.ExitStatus.NormalExit and ready
+            popup.button(QMessageBox.StandardButton.Close).setEnabled(True)
+            if success:
                 self._ffmpeg_setup_failed = False
                 self._ffmpeg_setup_status = "FFmpeg tools ready"
                 self.status.setText("FFmpeg tools ready")
@@ -3492,7 +3502,7 @@ class MainWindow(QMainWindow):
                     )
             else:
                 self._ffmpeg_setup_failed = True
-                self._ffmpeg_setup_status = "FFmpeg setup failed"
+                self._ffmpeg_setup_status = "FFmpeg setup failed (original tools retained if available)"
                 self.status.setText("FFmpeg setup failed")
                 detail = self._ffmpeg_setup_output.strip().splitlines()[-1] if self._ffmpeg_setup_output.strip() else f"Setup exited with code {code}."
                 QMessageBox.critical(
@@ -3501,12 +3511,17 @@ class MainWindow(QMainWindow):
                     f"\n\nExpected files:\n{FFMPEG_BIN_DIR / 'ffmpeg.exe'}\n{FFMPEG_BIN_DIR / 'ffprobe.exe'}\n{FFMPEG_BIN_DIR / 'ffplay.exe'}"
                 )
             self._ffmpeg_setup_proc = None
+            popup.setModal(False)
+            popup.close()
             self._refresh_queue_views()
-            if ready:
+            if getattr(self, "_ffmpeg_recovery_deferred", False):
+                QTimer.singleShot(0, self._recover_interrupted_job)
+            elif ready:
                 QTimer.singleShot(0, self._start_next_pending)
 
         proc.readyReadStandardOutput.connect(read_setup_output)
         proc.finished.connect(setup_done)
+        proc.errorOccurred.connect(lambda error: setup_done(-1, QProcess.ExitStatus.CrashExit) if error == QProcess.ProcessError.FailedToStart else None)
         self.status.setText("Preparing FFmpeg tools…")
         proc.start()
         return False
@@ -3527,6 +3542,9 @@ class MainWindow(QMainWindow):
         return max(candidates, key=lambda j: float(j.get("created_at") or 0))
 
     def _start_next_pending(self):
+        if self._ffmpeg_setup_proc is not None: return
+        if not ffmpeg_bundle_current() and not getattr(self, "_ffmpeg_migration_attempted", False):
+            self._ensure_ffmpeg_async(); return
         if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning: return
         if getattr(self, "_codex_defer_start", False):
             return
@@ -9647,6 +9665,8 @@ exit /b %RC%
                 pass
 
     def closeEvent(self, e):
+        if self._ffmpeg_setup_proc and self._ffmpeg_setup_proc.state() != QProcess.ProcessState.NotRunning:
+            e.ignore(); return
         if self._builder_shutdown_pending:
             e.ignore()
             return
