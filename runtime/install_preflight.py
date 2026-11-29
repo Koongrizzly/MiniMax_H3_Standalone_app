@@ -5,6 +5,7 @@ Keep application installs isolated; models are discovered rather than forcibly m
 from __future__ import annotations
 import json
 import subprocess
+from runtime.ffmpeg_tools import bundle_current, nvenc_status_text, tools_ready
 from pathlib import Path
 from helpers.shared_whisper import shared_python, ct2_medium, cpp_medium
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
@@ -92,7 +93,7 @@ def media_state(owner=None):
     overrides = paths()
     binroot = ROOT/'presets/bin'
     ffroot = Path(overrides.get('ffmpeg', str(binroot)))
-    ff_ok = all((ffroot / name).is_file() for name in ('ffmpeg.exe','ffprobe.exe','ffplay.exe'))
+    ff_ok = tools_ready() and bundle_current()
     cpp_folder = ROOT/'presets/bin/whisper'
     cpp_exe = Path(overrides.get('whisper_cpp_exe', str(cpp_folder/'whisper-cli.exe')))
     cpp_model = Path(overrides.get('whisper_cpp_model', str(cpp_folder/'ggml-small.bin')))
@@ -108,7 +109,7 @@ def media_state(owner=None):
     return [
         dict(key='h3_image', title='MiniMax H3 Image', ok=image_ready(owner), action='Install / configure', note='Image engine, diffusion, text encoder and Image VAE'),
         dict(key='grizzly', title='GrizzlyMax environment', ok=(ROOT/'environments/.minimax_h3_int4/python.exe').is_file() or (ROOT/'environments/.minimax_h3_int4/Scripts/python.exe').is_file(), action='Install', note='GrizzlyMax root install.bat; existing models are preserved'),
-        dict(key='ffmpeg', title='FFmpeg bundle', ok=ff_ok, action='Download', note='Needs ffmpeg.exe, ffprobe.exe and ffplay.exe in presets/bin'),
+        dict(key='ffmpeg', title='FFmpeg bundle', ok=ff_ok, action='Download', note='Local tools in presets/bin. '+nvenc_status_text()),
         dict(key='shared_cpp_whisper', title='Shared Whisper.cpp — Prompt Builder + Music Clip Creator', ok=whisper_shared_ok, action='Install', note='One shared whisper-cli.exe install for both tools; supports GGML/GGUF-compatible models and uses the existing Music Clip Creator whisper.cpp runtime when available'),
         dict(key='prompt_llama', title='Prompt Builder — llama.cpp GGUF backend', ok=bool(llama), action='Install', note='Optional local GGUF backend. Uses Prompt Builder CUDA llama.cpp bundle under presets/bin/llama or your selected llama-server.exe; GGUF model is chosen in Prompt Builder'),
         dict(key='beat', title='BeatSyncFX environment', ok=bool(beat_env and (BEAT/'helpers/gui.py').is_file()), action='Install', note='Separate portable BeatSyncFX environment; does not modify GrizzlyMax Python'),
@@ -134,7 +135,7 @@ def _cmd_for(key, action=None):
         py = ROOT/'environments/.minimax_h3_int4/python.exe'
         if not py.is_file(): py = ROOT/'environments/.minimax_h3_int4/Scripts/python.exe'
         if not py.is_file(): return None, None
-        return [str(py), str(ROOT/'presets/extra_env/install_ffmpeg_bundle.py')], ROOT
+        return [str(py), '-m', 'runtime.ensure_ffmpeg', '--force'], ROOT
     if key == 'shared_cpp_whisper':
         script = ROOT/'presets/extra_env/install_shared_whisper_cpp.bat'
         if script.is_file(): return ['cmd.exe', '/c', str(script)], ROOT
@@ -324,6 +325,14 @@ class PreflightDialog(QDialog):
                 self.locate(key)
                 continue
             if choice not in ('install', 'repair', 'relay_2', 'relay_4', 'relay_both'): continue
+            if key == 'ffmpeg' and hasattr(self.parent(), '_ensure_ffmpeg_async'):
+                owner = self.parent()
+                if any(j.get('state') == 'running' for j in owner.queue_jobs):
+                    QMessageBox.warning(self, 'FFmpeg in use', 'Finish or cancel the active job before updating FFmpeg.')
+                    continue
+                self.accept()
+                owner._ensure_ffmpeg_async(force=True)
+                continue
             command,cwd=_cmd_for(key, choice)
             if not command:
                 QMessageBox.warning(self,'Installer unavailable',f'Installer for {record["title"]} cannot run yet. Install GrizzlyMax/BeatSyncFX core environment first, then validate again.')

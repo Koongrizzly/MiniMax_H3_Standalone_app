@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import tempfile
 import math
 import os
 import shutil
@@ -16,8 +19,11 @@ from runtime.paths import ROOT
 
 BIN_DIR = ROOT / "presets" / "bin"
 TOOLS = ("ffmpeg.exe", "ffprobe.exe", "ffplay.exe")
-DOWNLOAD_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
-DOWNLOAD_NAME = ".ffmpeg-release-essentials.zip"
+DOWNLOAD_URL = "https://github.com/GyanD/codexffmpeg/releases/download/8.0.1/ffmpeg-8.0.1-essentials_build.zip"
+PACKAGE_REVISION = "gyan-8.0.1-essentials-nvenc13-r1"
+DOWNLOAD_SHA256 = "e2aaeaa0fdbc397d4794828086424d4aaa2102cef1fb6874f6ffd29c0b88b673"
+STATE_FILE = ROOT / "presets" / "setsave" / "ffmpeg_bundle.json"
+DOWNLOAD_NAME = ".ffmpeg-8.0.1-essentials.zip"
 USER_AGENT = "MiniMax-H3-Standalone/1.0"
 
 
@@ -29,22 +35,23 @@ def tool_path(name: str) -> Path:
 
 
 def missing_tools() -> list[str]:
-    return [name for name in TOOLS if not (BIN_DIR / name).is_file()]
+    return [name for name in TOOLS if not (BIN_DIR / name).is_file() or (BIN_DIR / name).stat().st_size == 0]
 
 
 def tools_ready() -> bool:
     return not missing_tools()
 
 
-def verify_tools(run_version_check: bool = True) -> tuple[bool, list[str]]:
-    missing = missing_tools()
+def verify_tools(run_version_check: bool = True, folder=None) -> tuple[bool, list[str]]:
+    folder = BIN_DIR if folder is None else folder
+    missing = [name for name in TOOLS if not (folder / name).is_file() or (folder / name).stat().st_size == 0]
     if missing:
         return False, [f"Missing {name}" for name in missing]
     if not run_version_check:
         return True, []
     errors: list[str] = []
     for name in TOOLS:
-        exe = BIN_DIR / name
+        exe = folder / name
         try:
             p = subprocess.run(
                 [str(exe), "-version"],
@@ -147,7 +154,7 @@ def _single_download(url: str, archive: Path, progress, total: int | None = None
 
 def _parallel_download(url: str, archive: Path, total: int, progress) -> None:
     workers = _worker_count()
-    part_dir = BIN_DIR / ".ffmpeg-download-parts"
+    part_dir = archive.parent / ".ffmpeg-download-parts"
     shutil.rmtree(part_dir, ignore_errors=True)
     part_dir.mkdir(parents=True, exist_ok=True)
 
@@ -267,63 +274,123 @@ def _download_archive(archive: Path, progress) -> None:
         # parallel requests. Retry cleanly with one stream rather than failing
         # the first-start setup.
         progress(f"Retrying FFmpeg download...")
-        shutil.rmtree(BIN_DIR / ".ffmpeg-download-parts", ignore_errors=True)
+        shutil.rmtree(archive.parent / ".ffmpeg-download-parts", ignore_errors=True)
         archive.unlink(missing_ok=True)
         _single_download(DOWNLOAD_URL, archive, progress, total)
 
 
-def ensure_ffmpeg_tools(progress=print) -> tuple[bool, str]:
-    """Ensure ffmpeg/ffprobe/ffplay live directly in ROOT/presets/bin."""
+def bundle_state():
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _fingerprint():
+    return {name: [(BIN_DIR / name).stat().st_size, (BIN_DIR / name).stat().st_mtime_ns] for name in TOOLS}
+
+
+def bundle_current():
+    try:
+        state = bundle_state()
+        return tools_ready() and state.get("revision") == PACKAGE_REVISION and state.get("files") == _fingerprint()
+    except OSError:
+        return False
+
+
+def nvenc_test(folder):
+    try:
+        result = subprocess.run([str(folder / "ffmpeg.exe"), "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=128x128:rate=24", "-frames:v", "3", "-c:v", "h264_nvenc", "-f", "null", "-"], capture_output=True, text=True, errors="replace", timeout=25, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return {"ok": result.returncode == 0, "detail": (result.stderr.strip()[-1500:] or ("H264 NVENC encode passed" if result.returncode == 0 else f"Exit {result.returncode}"))}
+    except Exception as exc:
+        return {"ok": False, "detail": str(exc)}
+
+
+def _save_state(nvenc):
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"revision": PACKAGE_REVISION, "files": _fingerprint(), "nvenc": nvenc}, indent=2), encoding="utf-8")
+    os.replace(tmp, STATE_FILE)
+
+
+def nvenc_status_text():
+    if not bundle_current():
+        return "Compatibility update pending; NVENC not tested for this bundle."
+    test = bundle_state().get("nvenc", {})
+    return "H264 NVENC: " + ("passed installation test" if test.get("ok") else "unavailable at installation test: " + str(test.get("detail", "unknown"))[:350])
+
+
+def ensure_ffmpeg_tools(progress=print, *, migrate=False, force=False) -> tuple[bool, str]:
+    """Worker callers only repair missing tools; startup/manual installer may migrate."""
     BIN_DIR.mkdir(parents=True, exist_ok=True)
-    missing = missing_tools()
-    if not missing:
+    if not force and tools_ready() and (not migrate or bundle_current()):
         ok, errors = verify_tools(True)
         if ok:
             return True, f"FFmpeg tools ready in {BIN_DIR}"
-        progress("Existing FFmpeg tools failed verification; reinstalling them.")
-        missing = list(TOOLS)
-
-    archive = BIN_DIR / DOWNLOAD_NAME
-    part_dir = BIN_DIR / ".ffmpeg-download-parts"
+    # Lock serializes installers; Windows also refuses replacement of running EXEs.
+    lock = BIN_DIR / ".ffmpeg-install.lock"
     try:
-        progress("FFmpeg tools are missing.")
-        progress("Downloading FFmpeg...")
-        _download_archive(archive, progress)
-
-        progress("Extracting ffmpeg.exe, ffprobe.exe and ffplay.exe ...")
-        found: dict[str, str] = {}
-        with zipfile.ZipFile(archive, "r") as zf:
-            for member in zf.namelist():
-                low = member.replace("\\", "/").lower()
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+    except FileExistsError:
+        return False, "FFmpeg installation lock exists; another installer may be active."
+    try:
+        with tempfile.TemporaryDirectory(prefix=".ffmpeg-stage-", dir=BIN_DIR) as work:
+            stage = Path(work)
+            archive = stage / DOWNLOAD_NAME
+            progress("Downloading compatible FFmpeg 8.0.1 bundle...")
+            _download_archive(archive, progress)
+            with archive.open("rb") as src:
+                digest = hashlib.file_digest(src, "sha256").hexdigest()
+            if digest != DOWNLOAD_SHA256:
+                raise RuntimeError("FFmpeg archive SHA-256 mismatch; existing binaries untouched")
+            progress("Extracting verified FFmpeg tools...")
+            with zipfile.ZipFile(archive) as zf:
                 for name in TOOLS:
-                    if low.endswith("/bin/" + name) or low == name:
-                        found[name] = member
-            absent = [n for n in TOOLS if n not in found]
-            if absent:
-                raise RuntimeError("Downloaded archive does not contain: " + ", ".join(absent))
+                    matches = [n for n in zf.namelist() if n.lower().endswith("/bin/" + name)]
+                    if len(matches) != 1:
+                        raise RuntimeError(f"Expected exactly one {name} in archive")
+                    with zf.open(matches[0]) as src, (stage / name).open("wb") as dst:
+                        shutil.copyfileobj(src, dst)
+            ok, errors = verify_tools(True, stage)
+            if not ok:
+                raise RuntimeError("Staged verification failed: " + "; ".join(errors))
+            test = nvenc_test(stage)
+            progress("NVENC: " + test["detail"])
+            # Preserve a working hardware encoder if the candidate regresses it.
+            if not test["ok"] and tools_ready() and nvenc_test(BIN_DIR)["ok"]:
+                raise RuntimeError("Candidate NVENC test failed but existing encoder works; retaining original bundle")
+            backup = Path(tempfile.mkdtemp(prefix="ffmpeg-", dir=_backup_root()))
             for name in TOOLS:
-                target = BIN_DIR / name
-                tmp = BIN_DIR / (name + ".new")
-                with zf.open(found[name], "r") as src, open(tmp, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-                os.replace(tmp, target)
-
-        ok, errors = verify_tools(True)
-        if not ok:
-            raise RuntimeError("FFmpeg verification failed: " + "; ".join(errors))
-        progress(f"FFmpeg tools verified in {BIN_DIR}")
-        return True, f"FFmpeg tools installed and verified in {BIN_DIR}"
+                if (BIN_DIR / name).exists():
+                    shutil.copy2(BIN_DIR / name, backup / name)
+            replaced = []
+            try:
+                for name in TOOLS:
+                    os.replace(stage / name, BIN_DIR / name)
+                    replaced.append(name)
+                ok, errors = verify_tools(True)
+                if not ok:
+                    raise RuntimeError("Installed verification failed: " + "; ".join(errors))
+                _save_state(test)
+            except Exception:
+                for name in reversed(replaced):
+                    old = backup / name
+                    if old.exists():
+                        shutil.copy2(old, BIN_DIR / name)
+                    else:
+                        (BIN_DIR / name).unlink(missing_ok=True)
+                raise
+            progress(f"FFmpeg verified; previous binaries backed up in {backup}")
+            return True, f"FFmpeg tools installed and verified in {BIN_DIR}"
     except Exception as exc:
         return False, str(exc)
     finally:
-        archive.unlink(missing_ok=True)
-        shutil.rmtree(part_dir, ignore_errors=True)
-        part = archive.with_suffix(archive.suffix + ".part")
-        part.unlink(missing_ok=True)
-        for name in TOOLS:
-            try:
-                tmp = BIN_DIR / (name + ".new")
-                if tmp.exists():
-                    tmp.unlink()
-            except Exception:
-                pass
+        lock.unlink(missing_ok=True)
+
+
+def _backup_root():
+    path = ROOT / "backups" / "ffmpeg_bundle"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
