@@ -3,7 +3,8 @@ import json, os, sys, subprocess, time, socket, urllib.request, urllib.parse, re
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QProcess, QTimer, QEvent, QUrl, QSizeF, Signal, QLockFile, QProcessEnvironment
+from PySide6.QtCore import Qt, QProcess, QTimer, QEvent, QUrl, QSizeF, Signal, QLockFile, QProcessEnvironment, QThread
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 from PySide6.QtGui import QDesktopServices, QTextCursor, QPainter, QColor, QBrush, QPixmap, QIcon
 
 try:
@@ -242,6 +243,108 @@ def _hud_rate(bytes_per_sec):
     return f"{v/1024:.0f} KB/s", v/(1024**2)
 
 
+class HardwareMonitor(QThread):
+    """One serial sampler; no hardware APIs or subprocess waits on the GUI thread."""
+    sampled = Signal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._condition = threading.Condition()
+        self._enabled = False
+        self._stopping = False
+
+    def set_enabled(self, enabled):
+        with self._condition:
+            self._enabled = bool(enabled)
+            self._condition.notify_all()
+
+    def stop(self):
+        with self._condition:
+            self._stopping = True
+            self._condition.notify_all()
+
+    def run(self):
+        handle = None
+        initialized = False
+        next_sample = next_fallback = next_nvml = 0.0
+        last_net = None
+        last_net_t = time.monotonic()
+        gpu = None
+        try:
+            while True:
+                with self._condition:
+                    while not self._stopping:
+                        delay = next_sample - time.monotonic()
+                        if self._enabled and delay <= 0:
+                            break
+                        self._condition.wait(delay if self._enabled else None)
+                    if self._stopping:
+                        return
+                now = time.monotonic()
+                if handle is None and pynvml is not None and now >= next_nvml:
+                    next_nvml = now + 30.0
+                    try:
+                        if not initialized:
+                            pynvml.nvmlInit()
+                            initialized = True
+                        if pynvml.nvmlDeviceGetCount() > 0:
+                            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+                    except Exception:
+                        handle = None
+                if handle is not None:
+                    try:
+                        mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
+                        gpu = (mem.used / 1024**3, mem.total / 1024**3,
+                               int(pynvml.nvmlDeviceGetUtilizationRates(handle).gpu),
+                               int(pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU)))
+                    except Exception:
+                        handle = None
+                        gpu = None
+                if handle is None and now >= next_fallback:
+                    # Preserve monitoring on systems without NVML, but never
+                    # spawn at log-output frequency or overlap subprocesses.
+                    next_fallback = now + 10.0
+                    try:
+                        out = subprocess.check_output([
+                            'nvidia-smi',
+                            '--query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu',
+                            '--format=csv,noheader,nounits'], stderr=subprocess.DEVNULL,
+                            text=True, timeout=0.8,
+                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                        vals = [float(v.strip()) for v in out.strip().splitlines()[0].split(',')]
+                        gpu = (vals[0] / 1024, vals[1] / 1024, int(vals[2]), int(vals[3]))
+                    except Exception:
+                        gpu = None
+                data = {'gpu': gpu}
+                if psutil is not None:
+                    try:
+                        vm = psutil.virtual_memory()
+                        data['memory'] = ((vm.total - vm.available) / 1024**3, vm.total / 1024**3, vm.percent)
+                        data['cpu'] = float(psutil.cpu_percent(interval=None))
+                        cur = psutil.net_io_counters()
+                        stamp = time.monotonic()
+                        if last_net is not None:
+                            dt = max(0.1, stamp - last_net_t)
+                            data['network'] = (max(0, cur.bytes_recv - last_net.bytes_recv) / dt,
+                                               max(0, cur.bytes_sent - last_net.bytes_sent) / dt)
+                        last_net, last_net_t = cur, stamp
+                    except Exception:
+                        pass
+                with self._condition:
+                    if self._stopping:
+                        return
+                    if self._enabled:
+                        self.sampled.emit(data)
+                # A full interval after completion prevents catch-up bursts.
+                next_sample = time.monotonic() + 1.5
+        finally:
+            if initialized:
+                try:
+                    pynvml.nvmlShutdown()
+                except Exception:
+                    pass
+
+
 class SystemHud(QLabel):
     """Compact always-visible system HUD inspired by the user's FrameVision monitor."""
     def __init__(self, parent=None):
@@ -261,51 +364,41 @@ class SystemHud(QLabel):
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setToolTip("Live GPU VRAM/load/temperature, DDR RAM, CPU load, network traffic above 100 KB/s, and local date/time.")
-        self._last_net = None
-        self._last_net_t = time.monotonic()
-        self._nvml_handle = None
-        if pynvml is not None:
-            try:
-                pynvml.nvmlInit()
-                if pynvml.nvmlDeviceGetCount() > 0:
-                    self._nvml_handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-            except Exception:
-                self._nvml_handle = None
-        if psutil is not None:
-            try:
-                psutil.cpu_percent(interval=None)
-                self._last_net = psutil.net_io_counters()
-            except Exception:
-                pass
+        self._monitor_enabled = False
+        self._hardware_cache = {}
+        self._monitor = HardwareMonitor(self)
+        self._monitor.sampled.connect(self._cache_sample)
+        # Start once. A disabled HUD parks this thread on a condition variable.
+        self._monitor.start()
         self.timer = QTimer(self)
         self.timer.setInterval(1500)
         self.timer.timeout.connect(self.refresh)
-        self.timer.start()
-        self.refresh()
 
-    def _gpu(self):
-        if self._nvml_handle is not None and pynvml is not None:
-            try:
-                mem = pynvml.nvmlDeviceGetMemoryInfo(self._nvml_handle)
-                util = pynvml.nvmlDeviceGetUtilizationRates(self._nvml_handle).gpu
-                temp = pynvml.nvmlDeviceGetTemperature(self._nvml_handle, pynvml.NVML_TEMPERATURE_GPU)
-                return mem.used/(1024**3), mem.total/(1024**3), int(util), int(temp)
-            except Exception:
-                pass
-        try:
-            out = subprocess.check_output([
-                "nvidia-smi",
-                "--query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu",
-                "--format=csv,noheader,nounits"
-            ], stderr=subprocess.DEVNULL, text=True, timeout=0.8).strip().splitlines()[0]
-            vals=[x.strip() for x in out.split(',')]
-            return float(vals[0])/1024.0, float(vals[1])/1024.0, int(float(vals[2])), int(float(vals[3]))
-        except Exception:
-            return None
+    def set_monitoring_enabled(self, enabled):
+        self._monitor_enabled = bool(enabled)
+        self._monitor.set_enabled(enabled)
+        if enabled:
+            self.timer.start()
+            self.refresh()
+        else:
+            self.timer.stop()
+
+    def _cache_sample(self, data):
+        if self._monitor_enabled:
+            self._hardware_cache = data
+
+    def shutdown(self):
+        self.set_monitoring_enabled(False)
+        self._monitor.stop()
+        # Never destroy a running QThread. Hardware calls are serial and the
+        # only subprocess has a bounded timeout; no forced thread termination.
+        self._monitor.wait()
 
     def refresh(self):
+        if not self._monitor_enabled:
+            return
         parts=[]
-        gpu=self._gpu()
+        gpu=self._hardware_cache.get('gpu')
         if gpu:
             used,total,util,temp=gpu
             fill=(used/total*100.0) if total else 0
@@ -316,33 +409,18 @@ class SystemHud(QLabel):
         else:
             parts.append("GPU : N/A")
 
-        if psutil is not None:
-            try:
-                vm=psutil.virtual_memory(); used=(vm.total-vm.available)/(1024**3); total=vm.total/(1024**3)
-                parts.append(f"DDR {used:.1f}/{total:.0f} {vm.percent:.0f}%")
-            except Exception:
-                parts.append("DDR N/A")
-            try:
-                cpu=float(psutil.cpu_percent(interval=None))
-                parts.append("CPU " + _hud_span(f"{cpu:.0f}%", _hud_color(cpu,None,85,95)))
-            except Exception:
-                parts.append("CPU N/A")
-            try:
-                now_t=time.monotonic(); cur=psutil.net_io_counters()
-                if self._last_net is not None:
-                    dt=max(0.1, now_t-self._last_net_t)
-                    dl=max(0,cur.bytes_recv-self._last_net.bytes_recv)/dt
-                    ul=max(0,cur.bytes_sent-self._last_net.bytes_sent)/dt
-                    # Only display a direction when it exceeds 100 KB/s.
-                    if dl > 100*1024:
-                        txt,mbs=_hud_rate(dl); parts.append("DL " + _hud_span(txt, _hud_color(mbs,10,50,95)))
-                    if ul > 100*1024:
-                        txt,mbs=_hud_rate(ul); parts.append("UL " + _hud_span(txt, _hud_color(mbs,10,50,95)))
-                self._last_net=cur; self._last_net_t=now_t
-            except Exception:
-                pass
+        memory = self._hardware_cache.get('memory')
+        if memory is not None:
+            used, total, percent = memory
+            parts.append(f"DDR {used:.1f}/{total:.0f} {percent:.0f}%")
         else:
-            parts.extend(["DDR N/A","CPU N/A"])
+            parts.append('DDR N/A')
+        cpu = self._hardware_cache.get('cpu')
+        parts.append('CPU N/A' if cpu is None else 'CPU ' + _hud_span(f'{cpu:.0f}%', _hud_color(cpu,None,85,95)))
+        for label, rate in zip(('DL', 'UL'), self._hardware_cache.get('network', ())):
+            if rate > 100 * 1024:
+                txt, mbs = _hud_rate(rate)
+                parts.append(label + ' ' + _hud_span(txt, _hud_color(mbs,10,50,95)))
 
         # Keep the active generation visible in the HUD on every tab.
         try:
@@ -1440,6 +1518,24 @@ class MainWindow(QMainWindow):
         self._preview_trim_end_ms = None
         self._spinner_index = 0
         self._closing = False
+        self._queue_last_saved = float('-inf')
+        self._queue_save_timer = QTimer(self)
+        self._queue_save_timer.setSingleShot(True)
+        self._queue_save_timer.timeout.connect(self._checkpoint_queue_progress)
+        self._log_pending = ''
+        self._image_log_pending = ''
+        self._log_flush_timer = QTimer(self)
+        self._log_flush_timer.setSingleShot(True)
+        self._log_flush_timer.setInterval(100)
+        self._log_flush_timer.timeout.connect(self._flush_gui_log)
+        self._builder_network = QNetworkAccessManager(self)
+        self._builder_replies = set()
+        self._builder_status_reply = None
+        self._builder_template_reply = None
+        self._builder_starting = False
+        self._builder_running_state = None
+        self._builder_open_when_ready = False
+        self._builder_shutdown_pending = False
         self._ffmpeg_setup_proc = None
         self._ffmpeg_setup_popup = None
         self._ffmpeg_setup_output = ""
@@ -1473,6 +1569,10 @@ class MainWindow(QMainWindow):
         self._apply_style()
         self._apply_first_run_defaults()
         self.load_last()
+        # Also honor the default on a first run with no saved settings. Sampling
+        # stays parked until all preferences have been restored.
+        self.system_hud.setVisible(self.system_hud_toggle.isChecked())
+        self.system_hud.set_monitoring_enabled(self.system_hud_toggle.isChecked())
         self._load_queue_state()
         self._init_telegram_remote()
         self._sync_resolution()
@@ -2011,36 +2111,69 @@ class MainWindow(QMainWindow):
             try:
                 self.prompt_webview.loadStarted.connect(self._enforce_prompt_builder_full_width)
                 self.prompt_webview.loadFinished.connect(lambda _ok=True: self._enforce_prompt_builder_full_width())
+                self.prompt_webview.loadFinished.connect(self._prompt_builder_loaded)
             except Exception:
                 pass
 
         self.builder_timer = QTimer(self)
-        self.builder_timer.setInterval(1500)
+        self.builder_timer.setInterval(3000)
         self.builder_timer.timeout.connect(self._poll_prompt_builder_status)
         self.builder_timer.start()
+        self.tabs.currentChanged.connect(self._prompt_builder_tab_changed)
         QTimer.singleShot(500, self._start_prompt_builder)
+
+    def _prompt_builder_tab_changed(self, _index):
+        visible = self.tabs.currentWidget() is self.prompt_builder_page
+        self.builder_timer.setInterval(3000 if visible else 30000)
+        if visible:
+            self._poll_prompt_builder_status()
+
+    def _prompt_builder_loaded(self, ok):
+        # A reloaded document has lost its JS state even when the job is unchanged.
+        self._builder_running_state = None
+        if ok:
+            self._sync_prompt_builder_job_state()
+
+    def _open_ready_prompt_builder(self):
+        if self._builder_open_when_ready:
+            self._builder_open_when_ready = False
+            QDesktopServices.openUrl(QUrl(self.builder_url))
 
     def _port_is_free(self, port: int) -> bool:
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                sock.settimeout(0.25)
-                return sock.connect_ex(("127.0.0.1", int(port))) != 0
+                sock.bind(("127.0.0.1", int(port)))
+                return True
         except Exception:
             return False
 
-    def _builder_status_on_port(self, port: int) -> bool:
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/api/status", timeout=0.7) as resp:
-                payload = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
-            return bool(payload.get("ok")) and payload.get("app") == "hailuo-h3-prompt-builder"
-        except Exception:
-            return False
+    def _builder_request(self, port, path, callback, body=None, timeout=700, allow_closing=False):
+        request = QNetworkRequest(QUrl(f'http://127.0.0.1:{int(port)}{path}'))
+        request.setTransferTimeout(timeout)
+        if body is None:
+            reply = self._builder_network.get(request)
+        else:
+            request.setHeader(QNetworkRequest.KnownHeaders.ContentTypeHeader, 'application/json')
+            reply = self._builder_network.post(request, body)
+        self._builder_replies.add(reply)
+        def finished():
+            self._builder_replies.discard(reply)
+            try:
+                ok = reply.error() == QNetworkReply.NetworkError.NoError
+                try:
+                    payload = json.loads(bytes(reply.readAll()).decode('utf-8') or '{}')
+                except (ValueError, UnicodeError):
+                    payload = {}
+                if not self._closing or allow_closing:
+                    callback(ok, payload)
+            finally:
+                reply.deleteLater()
+        reply.finished.connect(finished)
+        return reply
 
-    def _choose_prompt_builder_port(self, preferred: int = 8785) -> int:
-        for port in (preferred, 8786, 8787, 8788, 8789, 8790):
-            if self._builder_status_on_port(port) or self._port_is_free(port):
-                return int(port)
-        return int(preferred)
+    @staticmethod
+    def _builder_ready(ok, payload):
+        return ok and isinstance(payload, dict) and bool(payload.get('ok')) and payload.get('app') == 'hailuo-h3-prompt-builder'
 
 
     def _set_prompt_builder_template_default(self):
@@ -2050,22 +2183,18 @@ class MainWindow(QMainWindow):
         it only changes the active backend to the built-in prompt engine so reopening
         the standalone app cannot start a local LLM unexpectedly.
         """
-        if self.builder_template_default_applied or not self.builder_port:
+        if self.builder_template_default_applied or not self.builder_port or self._builder_template_reply is not None:
             return
-        base = f"http://127.0.0.1:{int(self.builder_port)}"
-        try:
-            body = json.dumps({"backend": "builtin"}).encode("utf-8")
-            req = urllib.request.Request(
-                base + "/api/settings/llm", data=body,
-                headers={"Content-Type": "application/json"}, method="POST"
-            )
-            urllib.request.urlopen(req, timeout=2.0).read()
-            self.builder_template_default_applied = True
-        except Exception:
-            # The poller will retry once the local Prompt Builder server is ready.
-            return
+        def applied(ok, _payload):
+            self._builder_template_reply = None
+            self.builder_template_default_applied = ok
+        self._builder_template_reply = self._builder_request(
+            self.builder_port, '/api/settings/llm', applied,
+            json.dumps({'backend': 'builtin'}).encode('utf-8'), timeout=2000)
 
     def _start_prompt_builder(self):
+        if self._closing or self._builder_starting:
+            return
         self.builder_template_default_applied = False
         builder_root = self._builder_root()
         server_py = builder_root / "server.py"
@@ -2076,13 +2205,36 @@ class MainWindow(QMainWindow):
             self.builder_status.setText(f"Prompt Builder running — {self.builder_url}")
             return
 
-        self.builder_port = self._choose_prompt_builder_port(8785)
-        self.builder_url = f"http://127.0.0.1:{self.builder_port}"
-        if self._builder_status_on_port(self.builder_port):
-            self.builder_status.setText(f"Prompt Builder ready — {self.builder_url}")
-            self._set_prompt_builder_template_default()
-            self._load_prompt_builder_view()
+        self._builder_starting = True
+        self._find_prompt_builder_port(iter((8785, 8786, 8787, 8788, 8789, 8790)))
+
+    def _find_prompt_builder_port(self, ports):
+        port = next(ports, None)
+        if port is None:
+            self._builder_starting = False
+            self.builder_status.setText('Prompt Builder ports are occupied')
             return
+        def checked(ok, payload):
+            if self._builder_ready(ok, payload):
+                self._builder_starting = False
+                self.builder_port = port
+                self.builder_url = f'http://127.0.0.1:{port}'
+                self._set_prompt_builder_template_default()
+                self._load_prompt_builder_view()
+                self.builder_status.setText(f'Prompt Builder ready — {self.builder_url}')
+                self._open_ready_prompt_builder()
+            elif self._port_is_free(port):
+                self._builder_starting = False
+                self.builder_port = port
+                self.builder_url = f'http://127.0.0.1:{port}'
+                self._launch_prompt_builder()
+            else:
+                self._find_prompt_builder_port(ports)
+        self._builder_request(port, '/api/status', checked)
+
+    def _launch_prompt_builder(self):
+        builder_root = self._builder_root()
+        server_py = builder_root / 'server.py'
 
         try:
             python_exe = str(PYTHON if PYTHON.is_file() else Path(sys.executable))
@@ -2099,14 +2251,25 @@ class MainWindow(QMainWindow):
             self.builder_status.setText(f"Prompt Builder failed to start: {exc}")
 
     def _poll_prompt_builder_status(self):
-        if not self.builder_port:
+        visible = self.tabs.currentWidget() is self.prompt_builder_page
+        # Hidden tabs still notice a stopped server, at a much lower rate.
+        self.builder_timer.setInterval(3000 if visible else 30000)
+        if self._closing or not self.builder_port or self._builder_starting or self._builder_status_reply is not None:
             return
-        if self._builder_status_on_port(self.builder_port):
-            self.builder_status.setText(f"Prompt Builder ready — {self.builder_url}")
-            self._set_prompt_builder_template_default()
-            self._load_prompt_builder_view()
-        elif self.builder_process is not None and self.builder_process.poll() is not None:
-            self.builder_status.setText("Prompt Builder stopped")
+        def checked(ok, payload):
+            self._builder_status_reply = None
+            if self._builder_ready(ok, payload):
+                self.builder_status.setText(f"Prompt Builder ready — {self.builder_url}")
+                self._set_prompt_builder_template_default()
+                self._load_prompt_builder_view()
+                self._open_ready_prompt_builder()
+            elif self.builder_process is not None and self.builder_process.poll() is not None:
+                self.builder_status.setText("Prompt Builder stopped")
+                if self._builder_open_when_ready:
+                    self._start_prompt_builder()
+            elif self._builder_open_when_ready:
+                self._start_prompt_builder()
+        self._builder_status_reply = self._builder_request(self.builder_port, '/api/status', checked)
 
     def _load_prompt_builder_view(self):
         if self.prompt_webview is None or not self.builder_url or self.builder_loaded_url == self.builder_url:
@@ -2140,10 +2303,11 @@ class MainWindow(QMainWindow):
             pass
 
     def _open_prompt_builder_browser(self):
-        if not self.builder_url or not self._builder_status_on_port(self.builder_port):
+        self._builder_open_when_ready = True
+        if not self.builder_url:
             self._start_prompt_builder()
-        if self.builder_url:
-            QDesktopServices.openUrl(QUrl(self.builder_url))
+        else:
+            self._poll_prompt_builder_status()
 
     def _transfer_prompt_from_builder(self):
         if self.prompt_webview is None:
@@ -2253,15 +2417,11 @@ class MainWindow(QMainWindow):
     def _stop_prompt_builder(self):
         if self.builder_timer is not None:
             self.builder_timer.stop()
-        if self.builder_port and self._builder_status_on_port(self.builder_port):
-            try:
-                req = urllib.request.Request(
-                    f"http://127.0.0.1:{int(self.builder_port)}/api/shutdown",
-                    data=b"{}", headers={"Content-Type": "application/json"}, method="POST"
-                )
-                urllib.request.urlopen(req, timeout=1.0).read()
-            except Exception:
-                pass
+        for reply in tuple(self._builder_replies):
+            reply.abort()
+        self._builder_status_reply = None
+        self._builder_template_reply = None
+        self._builder_starting = False
         if self.builder_process is not None:
             try:
                 self.builder_process.terminate()
@@ -2796,10 +2956,13 @@ class MainWindow(QMainWindow):
             and self.proc
             and self.proc.state() != QProcess.ProcessState.NotRunning
         )
+        if running == self._builder_running_state:
+            return
         try:
             self.prompt_webview.page().runJavaScript(
                 f"window.__minimaxGenerationRunning = {'true' if running else 'false'};"
             )
+            self._builder_running_state = running
         except Exception:
             pass
 
@@ -3150,14 +3313,27 @@ class MainWindow(QMainWindow):
         self.queue_jobs=[j for j in self.queue_jobs if j.get("state") != "cancelled"]
         self._save_queue_state(); self._refresh_queue_views()
 
+    def _checkpoint_queue_progress(self):
+        """Coalesce progress, retaining the last checkpoint's five-second floor."""
+        remaining = 5.0 - (time.monotonic() - self._queue_last_saved)
+        if remaining <= 0:
+            self._save_queue_state()
+        elif not self._queue_save_timer.isActive():
+            self._queue_save_timer.start(max(1, int(remaining * 1000) + 1))
+
     def _save_queue_state(self):
-        PRESET_DIR.mkdir(parents=True,exist_ok=True)
+        # Existing callers represent structural/state changes and stay immediate.
+        self._queue_save_timer.stop()
+        # Rate-limit failed progress writes too (for example a full drive).
+        self._queue_last_saved = time.monotonic()
         try:
+            PRESET_DIR.mkdir(parents=True,exist_ok=True)
             self._ensure_queue_job_numbers()
             payload=json.dumps({"version":4,"saved_at":time.time(),"next_job_number":self._next_job_number_value,"next_render_number":self._next_render_number_value,"jobs":self.queue_jobs},indent=2,ensure_ascii=False)
             tmp=QUEUE_FILE.with_suffix(QUEUE_FILE.suffix+".tmp")
             tmp.write_text(payload,encoding="utf-8")
             os.replace(str(tmp),str(QUEUE_FILE))
+            self._queue_last_saved = time.monotonic()
         except Exception as exc:
             if hasattr(self,"log"): self.append_log(f"Queue save warning: {exc}\n")
 
@@ -3502,7 +3678,7 @@ class MainWindow(QMainWindow):
                 self.append_log("ERROR: " + self.proc.errorString() + "\n")
                 job["log_tail"] = self.proc.errorString()
                 self._finished(1, QProcess.ExitStatus.CrashExit)
-        if job.get("job_type") == "h3_image": self.proc.errorOccurred.connect(launch_error)
+        if job.get("job_type") in ("h3_image", "relayvsr"): self.proc.errorOccurred.connect(launch_error)
         self.proc.start()
 
     def _stop_running_job(self, action):
@@ -3836,6 +4012,19 @@ class MainWindow(QMainWindow):
               and all(any(token in x for x in command) for token in ("{input}", "{output}", "{scale}")))
         return ok
 
+    def _relay_runner_error(self):
+        runner = ROOT / "runtime" / "relayvsr" / "runner.py"
+        try:
+            source = runner.read_text(encoding="utf-8-sig")
+            if not source.strip():
+                return f"RelayVSR runner is empty: {runner}. Restore runner.py from the GrizzlyMax application files."
+            code = compile(source, str(runner), "exec")
+            if "main" not in code.co_names:
+                return f"RelayVSR runner is incomplete: {runner}. Restore runner.py from the GrizzlyMax application files."
+        except (OSError, UnicodeError, SyntaxError) as exc:
+            return f"RelayVSR runner is missing or invalid: {runner} ({exc}). Restore runner.py from the GrizzlyMax application files."
+        return ""
+
     def _relay_install_status(self):
         py = ROOT / "environments" / "relayvsr" / "Scripts" / "python.exe"
         inference = ROOT / "models" / "relayvsr" / "native" / "native_comfy" / "comfy" / "ldm" / "wan" / "model_vsr.py"
@@ -3856,6 +4045,13 @@ class MainWindow(QMainWindow):
 
     def _relay_verify(self, parent=None):
         parent = parent or self
+        runner_error = self._relay_runner_error()
+        if runner_error:
+            QMessageBox.warning(parent, "RelayVSR", runner_error)
+            return
+        if not self._relay_config_valid():
+            QMessageBox.warning(parent, "RelayVSR", "RelayVSR runner configuration is missing or invalid. Use Repair RelayVSR first.")
+            return
         if not self._relay_install_status():
             QMessageBox.warning(parent, "RelayVSR", "Environment, backend or X4 INT8 model files are missing. Install or repair RelayVSR in Validate install first.")
             return
@@ -4088,6 +4284,10 @@ class MainWindow(QMainWindow):
         if scale not in allowed or (not source.is_file() and not spec.get("vsr_after_job_id")):
             return False
         if engine == "relayvsr":
+            runner_error = self._relay_runner_error()
+            if runner_error:
+                self._generation_notice("warning", "RelayVSR", runner_error)
+                return False
             if not self._relay_install_status():
                 self._generation_notice("information", "RelayVSR", "The X4 INT8 model and Flash VAE are required for X1, X2, X3 and X4 outputs. Open Validate install to install or repair RelayVSR.")
                 return False
@@ -6158,9 +6358,10 @@ class MainWindow(QMainWindow):
         self.extended_logging.setToolTip("Off = normal generation log (loads, settings, sampling/steps, decode, save). On = full diagnostic output including offload/VRAM details. Tile extraction is controlled separately.")
         self.tile_debugging = QCheckBox("Tile debugging"); self.tile_debugging.setChecked(False)
         self.tile_debugging.setToolTip("Off by default. When enabled, extracts a decoded frame plus tile plan/grid/overlay information for debugging video-VAE tile offloading. Leave this OFF unless testing tile offloading with the video VAE.")
-        clear = QPushButton("Clear log"); clear.clicked.connect(lambda: self.log.clear())
+        clear = QPushButton("Clear log"); clear.clicked.connect(self._clear_gui_log)
         top.addWidget(self.extended_logging); top.addWidget(self.tile_debugging); top.addStretch(); top.addWidget(clear); lv.addLayout(top)
         self.log = QPlainTextEdit(); self.log.setReadOnly(True); self.log.setMinimumHeight(300); lv.addWidget(self.log)
+        self.log.setMaximumBlockCount(2000)
         v.addWidget(lg, 1)
 
         credits = QGroupBox("Credits / open-source components")
@@ -6339,11 +6540,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "system_hud"):
             enabled = bool(enabled)
             self.system_hud.setVisible(enabled)
-            if enabled:
-                self.system_hud.refresh()
-                if not self.system_hud.timer.isActive(): self.system_hud.timer.start()
-            else:
-                self.system_hud.timer.stop()
+            self.system_hud.set_monitoring_enabled(enabled)
         # Persist immediately as well as through the normal last-settings save.
         if getattr(self, "_codex_automation", False):
             return
@@ -6836,7 +7033,35 @@ class MainWindow(QMainWindow):
             pass
 
     def append_log(self, text):
-        self.log.moveCursor(QTextCursor.MoveOperation.End); self.log.insertPlainText(text); self.log.moveCursor(QTextCursor.MoveOperation.End)
+        # Disk logging is handled separately before filtering; only presentation
+        # is coalesced/capped. Bound pending data even if the event loop is busy.
+        self._log_pending = (self._log_pending + text)[-512000:]
+        if not self._log_flush_timer.isActive():
+            self._log_flush_timer.start()
+
+    def _clear_gui_log(self):
+        self._log_flush_timer.stop()
+        self._log_pending = ''
+        self.log.clear()
+
+    def _flush_gui_log(self):
+        image_text, self._image_log_pending = self._image_log_pending, ''
+        if image_text and getattr(self, 'image_widget', None) is not None:
+            image_log = self.image_widget.logs
+            image_log.setMaximumBlockCount(2000)
+            cursor = QTextCursor(image_log.document())
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            cursor.insertText(image_text)
+        text, self._log_pending = self._log_pending, ''
+        if not text:
+            return
+        bar = self.log.verticalScrollBar()
+        follow = bar.value() >= bar.maximum() - 2
+        cursor = QTextCursor(self.log.document())
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(text)
+        if follow:
+            bar.setValue(bar.maximum())
 
     def _process_output(self):
         if not self.proc: return
@@ -6846,7 +7071,9 @@ class MainWindow(QMainWindow):
         job = self._job_by_id(self.current_job_id) if self.current_job_id else None
         if job:
             if job.get("job_type") == "h3_image" and getattr(self, "image_widget", None) is not None:
-                self.image_widget.logs.appendPlainText(text.rstrip())
+                self._image_log_pending = (self._image_log_pending + text)[-512000:]
+                if not self._log_flush_timer.isActive():
+                    self._log_flush_timer.start()
             job["log_tail"] = (job.get("log_tail", "") + text)[-24000:]
             for raw in text.replace("\r", "\n").splitlines():
                 line = raw.strip()
@@ -6899,9 +7126,7 @@ class MainWindow(QMainWindow):
                     job["phase"] = line[:80]
                     job["step_now"] = None
                     job["step_total"] = None
-            self._save_queue_state()
-            if hasattr(self, "system_hud"):
-                self.system_hud.refresh()
+            self._checkpoint_queue_progress()
         if self.extended_logging.isChecked():
             self.append_log(text)
             return
@@ -8100,7 +8325,7 @@ exit /b %RC%
         GGUF/llama-server or Ollama model cannot quietly keep several GiB of VRAM
         occupied when video generation begins. Failures are non-fatal but are logged.
         """
-        if not self.builder_port or not self._builder_status_on_port(self.builder_port):
+        if not self.builder_port:
             return
         base = f"http://127.0.0.1:{int(self.builder_port)}"
         try:
@@ -9055,6 +9280,21 @@ exit /b %RC%
         if diagnostic_job and diagnostic_job.get("job_type") == "timeline_assembly":
             self._assembly_trace(f"QPROCESS FINISHED job={diagnostic_job.get('job_number')} exit_code={code} status={status}")
         self._process_output()
+        # A successful process exit alone is not a successful RelayVSR render.
+        if (diagnostic_job and diagnostic_job.get("job_type") == "relayvsr"
+                and not self._termination_action and code in (0, 3)):
+            output = Path(str(diagnostic_job.get("output") or ""))
+            try:
+                valid_output = output.is_file() and output.stat().st_size >= 1024
+            except OSError:
+                valid_output = False
+            if not valid_output:
+                detail = (f"JOB_FAILED: RelayVSR process exited with code {code} but did not create a valid output MP4: "
+                          f"{output}. Check runtime/relayvsr/runner.py and the backend log.\n")
+                diagnostic_job["log_tail"] = (diagnostic_job.get("log_tail", "") + "\n" + detail)[-24000:]
+                self._write_job_log_file(detail)
+                self.append_log(detail)
+                code = 1
         self._write_job_log_file("", final=True)
         if self._closing:
             self.proc=None; return
@@ -9407,7 +9647,33 @@ exit /b %RC%
                 pass
 
     def closeEvent(self, e):
+        if self._builder_shutdown_pending:
+            e.ignore()
+            return
+        if not self._closing and self.builder_port:
+            # Preserve the server's graceful shutdown path without a blocking
+            # HTTP call or nested event loop. Finish closing on reply/timeout.
+            self._closing = True
+            self._builder_shutdown_pending = True
+            self.builder_timer.stop()
+            for reply in tuple(self._builder_replies):
+                reply.abort()
+            def shutdown_finished(_ok, _payload):
+                self._builder_shutdown_pending = False
+                self.close()
+            self._builder_request(self.builder_port, '/api/shutdown', shutdown_finished,
+                                  b'{}', timeout=1000, allow_closing=True)
+            e.ignore()
+            return
         self._closing = True
+        self._queue_save_timer.stop()
+        self._save_queue_state()
+        self._log_flush_timer.stop()
+        self._flush_gui_log()
+        if hasattr(self, 'queue_timer'):
+            self.queue_timer.stop()
+        if hasattr(self, 'system_hud'):
+            self.system_hud.shutdown()
         pack_proc = getattr(self, "_refpack_creation", None)
         if pack_proc is not None and pack_proc.state() != QProcess.ProcessState.NotRunning:
             pack_proc.kill(); pack_proc.waitForFinished(1500)
@@ -9444,6 +9710,8 @@ exit /b %RC%
             self._checkpoint_download_proc.kill()
             self._checkpoint_download_proc.waitForFinished(1500)
         self._stop_prompt_builder()
+        self._log_flush_timer.stop()
+        self._flush_gui_log()
         super().closeEvent(e)
 
 
