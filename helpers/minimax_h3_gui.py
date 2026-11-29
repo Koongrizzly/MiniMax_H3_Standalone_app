@@ -4244,30 +4244,6 @@ class MainWindow(QMainWindow):
         dialog.exec()
         dialog.deleteLater()
 
-    def _add_vsr_preflight_maintenance(self, dialog):
-        """Keep optional repair/verification next to the existing install actions."""
-        group = QGroupBox("VSR maintenance", dialog)
-        layout = QVBoxLayout(group)
-        note = QLabel("Use the installation list above for missing components. These actions repair an existing installation or check RelayVSR imports.")
-        note.setWordWrap(True)
-        layout.addWidget(note)
-        row = QHBoxLayout()
-        for label, action in (("Repair NVIDIA VSR", self._vsr_install),
-                              ("Repair RelayVSR", self._relay_install),
-                              ("Verify RelayVSR", self._relay_verify)):
-            button = QPushButton(label, group)
-            button.clicked.connect(lambda _checked=False, fn=action: self._run_preflight_vsr_action(dialog, fn))
-            row.addWidget(button)
-        layout.addLayout(row)
-        outer = dialog.layout()
-        if isinstance(outer, QVBoxLayout):
-            # Keep the original Recheck / Run selected actions / Close footer last.
-            outer.insertWidget(max(0, outer.count() - 1), group)
-        elif outer is not None:
-            outer.addWidget(group)
-        else:
-            group.deleteLater()
-
     def _run_preflight_vsr_action(self, dialog, action):
         # Avoid launching another installer while preflight owns a live process.
         if any(p.state() != QProcess.ProcessState.NotRunning for p in dialog.findChildren(QProcess)):
@@ -8289,7 +8265,6 @@ exit /b %RC%
                     self.image_widget.save_timer.stop()
                     self.image_widget.save()
                 dialog = PreflightDialog(self)
-                self._add_vsr_preflight_maintenance(dialog)
                 dialog.exec()
                 if self.image_widget is not None: self.image_widget.reload_install_settings()
             except Exception as exc:
