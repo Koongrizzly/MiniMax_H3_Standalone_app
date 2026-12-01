@@ -233,6 +233,7 @@ class RenderWorker(QThread):
             reader = threading.Thread(target=read_stderr, args=(self._proc,), daemon=True)
             reader.start()
             transparent = QImage(width, height, QImage.Format.Format_ARGB32)
+            has_video_text = any(e.get('style') == 'Video Inside Text' for e in p.get('events', []))
             freeze_frame = None
             freeze_time = None
             byte_count = width*height*4
@@ -257,9 +258,10 @@ class RenderWorker(QThread):
                     transparent=apply_video_effects(source,p,t)
                 else:
                     transparent.fill(0)
+                typography_source = transparent.copy() if process_video and has_video_text and any(e.get('style') == 'Video Inside Text' and float(e.get('start',0)) <= t < float(e.get('end',0)) for e in p.get('events', [])) else None
                 painter = QPainter(transparent)
                 try:
-                    paint_effects(painter, width, height, t, p)
+                    paint_effects(painter, width, height, t, p, source_frame=typography_source)
                 finally:
                     painter.end()
                 # Format_ARGB32 on little-endian Windows is BGRA, matching ffmpeg's rawvideo input.

@@ -25,7 +25,7 @@ def hits(project, t):
     return active
 
 def needs_video(project):
-    return any(str(e.get('style','')).removeprefix('Beat: ') in VIDEO_EFFECTS for e in project.get('events',[]))
+    return any(str(e.get('style','')).removeprefix('Beat: ') in (*VIDEO_EFFECTS, 'Video Inside Text') for e in project.get('events',[]))
 
 def stutter_target(project,t,fps):
     """Source-frame timestamp to hold on the hit; other audio/video times keep moving."""

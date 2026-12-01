@@ -23,6 +23,7 @@ from .core import (ROOT, new_project, load_project, save_project, load_settings,
                   save_settings, save_effects_template, load_effects_template, locate_ffmpeg, ffmpeg_default_directory, probe_video, snap_beat, split_lyrics,
                   import_slopcore_words, import_whisper_json, import_subtitles, import_beatmap)
 from .paint import paint_effects, MOTION_STUDIO_STYLES, BEAT_EFFECTS
+from .typography_settings import TITLE_SETTINGS
 from .video_distortion import apply_video_effects, needs_video, preview_stutter, VIDEO_EFFECTS
 from .motion_math import ENTRIES, EXITS
 from .media_layers import VideoFrames, is_video, media_duration
@@ -580,6 +581,7 @@ class Preview(QWidget):
         factor = min(self.width() / w, self.height() / h)
         dw, dh = w * factor, h * factor
         left, top = (self.width() - dw)/2, (self.height() - dh)/2
+        video_frame = None
         if not self.frame.isNull():
             video_frame = self.frame
             if needs_video(project):
@@ -597,7 +599,7 @@ class Preview(QWidget):
         p.scale(factor, factor)
         project['_media_frame_provider'] = self.app._preview_media_provider
         try:
-            paint_effects(p, w, h, self.app.current_time(), project)
+            paint_effects(p, w, h, self.app.current_time(), project, source_frame=video_frame)
         finally:
             project.pop('_media_frame_provider', None)
         if (hasattr(self.app,'media_tab') and self.app.tabs.currentWidget()==self.app.media_tab
@@ -1103,7 +1105,7 @@ class MainWindow(QMainWindow):
         help_seg = QLabel('Select one or more word rows, then assign a style to their time range. Every other section keeps the global style. Set global Style = Off if you want text ONLY in assigned segments. Segments can also be edited below.')
         help_seg.setWordWrap(True); seg_layout.addWidget(help_seg)
         seg_buttons = QHBoxLayout(); seg_layout.addLayout(seg_buttons)
-        self.segment_style = fixed_combo(['Off','Karaoke line','Word pop','Beat bounce','Type-on','Word Explosion','Ransom Note','Word Avalanche','Comic Impact'],'Word Explosion')
+        self.segment_style = fixed_combo(['Off','Karaoke line','Word pop','Beat bounce','Type-on','Word Explosion','Ransom Note','Word Avalanche','Comic Impact','Kinetic Lyrics','Word Tunnel','Screen Takeover'],'Word Explosion')
         seg_buttons.addWidget(self.segment_style,1)
         seg_buttons.addWidget(button('Assign to selected words',self.add_lyric_segment))
         seg_buttons.addWidget(button('Remove segment',self.remove_lyric_segment))
@@ -1115,7 +1117,7 @@ class MainWindow(QMainWindow):
         seg_layout.addWidget(self.segment_table)
         opt = QGroupBox('Lyric animation'); layout.addWidget(opt)
         form = QFormLayout(opt)
-        self.lyric_style = fixed_combo(['Off','Karaoke line','Word pop','Beat bounce','Type-on','Word Explosion','Ransom Note','Word Avalanche','Comic Impact'],'Karaoke line')
+        self.lyric_style = fixed_combo(['Off','Karaoke line','Word pop','Beat bounce','Type-on','Word Explosion','Ransom Note','Word Avalanche','Comic Impact','Kinetic Lyrics','Word Tunnel','Screen Takeover'],'Karaoke line')
         self.lyric_position = spin_int(5,95,78)
         self.lyric_size = spin_int(20,180,72)
         self.lyric_color = ColorPickerField('#F8F9FF')
@@ -1131,6 +1133,28 @@ class MainWindow(QMainWindow):
                               (self.highlight_color,'highlight_color','text'),
                               (self.lyric_font,'lyric_font','combo')]:
             self._bind_opt(ctl,key,typ)
+
+        kinetic_box = QGroupBox('Kinetic Lyrics — typography settings')
+        layout.addWidget(kinetic_box)
+        kform = QFormLayout(kinetic_box)
+        self.kinetic_style = fixed_combo(['Minimal','Dynamic','Chaotic'], 'Dynamic')
+        self.kinetic_timing = fixed_combo(['Phrase build','Strict word timing'], 'Phrase build')
+        self.kinetic_words = spin_int(2, 9, 6)
+        self.kinetic_rotation = spin_int(0, 100, 65)
+        self.kinetic_audio = fixed_combo(['Off','Beat','Bass','Midrange','Treble','Overall Energy'], 'Beat')
+        self.kinetic_strength = spin_int(0, 100, 55)
+        for label, ctl, key, typ in [
+            ('Composition', self.kinetic_style, 'kinetic_style', 'combo'),
+            ('Word visibility', self.kinetic_timing, 'kinetic_timing', 'combo'),
+            ('Words per composition', self.kinetic_words, 'kinetic_words', 'int'),
+            ('Rotation amount (%)', self.kinetic_rotation, 'kinetic_rotation', 'int'),
+            ('Music source', self.kinetic_audio, 'kinetic_audio', 'combo'),
+            ('Music intensity (%)', self.kinetic_strength, 'kinetic_strength', 'int')]:
+            kform.addRow(label, ctl)
+            self._bind_opt(ctl, key, typ)
+        knote = QLabel('Phrase build retains earlier words only during active cues in the same composition. Strict timing shows only current words. Both respect segment boundaries and hidden cues. Uses the lyric font, size and colors above.')
+        knote.setWordWrap(True)
+        kform.addRow(knote)
 
         self.source_toggle = button('▶  Show source lyrics / Whisper transcription tools', self.toggle_source_tools)
         layout.addWidget(self.source_toggle)
@@ -1364,7 +1388,7 @@ class MainWindow(QMainWindow):
     _EFFECT_GROUPS = (
         ('Text & Titles', '#AD93E5', ('Text Overlay', 'Pop Open', 'Side Slam', 'Stamp', 'Slide in',
           'Beat punch', 'Wobble', 'Neon tag', 'Echo Typography', 'Word Storm', 'Scramble Title', 'Terminal Scramble',
-          'Rolling Number', 'Speech Balloon / Callout', 'Corner Label', 'Scrolling Ticker',
+          'Digital Glitch Text', 'Particle Assembly', 'Matrix Assembly', 'Video Inside Text','3D Text Carousel','Electric Text','Audio Wave Typography','Shutter Slice', 'Rolling Number', 'Speech Balloon / Callout', 'Corner Label', 'Scrolling Ticker',
           'Text Reveal', 'Comic Burst')),
         ('Music Reactive', '#45BFA4', ('Equalizer 3-Band', 'Equalizer 12-Band', 'Equalizer LED', 'Equalizer Radial', 'Equalizer Mirror', 'Beat Heart',
           'Heartbeat', 'Kinetic Grid')),
@@ -1388,6 +1412,15 @@ class MainWindow(QMainWindow):
         'Echo Typography': 'Repeated text trails', 'Word Storm': 'Words scatter across the frame',
         'Terminal Scramble': 'Progressive terminal decoding with a moving scramble edge and music reaction',
         'Scramble Title': 'Random characters decode into title and credit',
+        'Digital Glitch Text': 'RGB split, sliced and corrupted typography with optional music reaction',
+        'Particle Assembly': 'Text assembles from particles and can disperse again at the end',
+        'Matrix Assembly': 'Falling code rain locks into readable text',
+        'Video Inside Text': 'Source footage visible inside letters with dimmed surroundings',
+        '3D Text Carousel': 'Rotating text ring with perspective',
+        'Electric Text': 'Animated electrical arcs around text',
+        'Audio Wave Typography': 'Individual letters dance with frequency bands',
+        'Shutter Slice': 'Horizontal or vertical strips slide into place',
+
         'Rolling Number': 'Spinning digits stop at your chosen number',
         'Speech Balloon / Callout': 'Speech, thought and pointer bubbles',
         'Corner Label': 'Small label in a screen corner',
@@ -1608,6 +1641,9 @@ class MainWindow(QMainWindow):
                                   (self.lyric_position,'lyric_position',False),(self.lyric_size,'lyric_size',False),
                                   (self.lyric_color,'lyric_color',False),(self.highlight_color,'highlight_color',False),
                                   (self.lyric_font,'lyric_font',True),
+                                  (self.kinetic_style,'kinetic_style',True),(self.kinetic_timing,'kinetic_timing',True),
+                                  (self.kinetic_words,'kinetic_words',False),(self.kinetic_rotation,'kinetic_rotation',False),
+                                  (self.kinetic_audio,'kinetic_audio',True),(self.kinetic_strength,'kinetic_strength',False),
                                   (self.fps,'fps',True),(self.encoder,'encoder',True),(self.crf,'crf',False)]:
             ctl.blockSignals(True)
             if isinstance(ctl,QComboBox):
@@ -2854,7 +2890,7 @@ class MainWindow(QMainWindow):
             self.edit_clock_effect(ev); return
         if style.startswith('Beat: '):
             self.edit_screen_beat_effect(ev, idx); return
-        if style not in ('Linked Callout','Data Card','Analysis Panel / Counter','Text Reveal','Planar Overlay','Scramble Title','Terminal Scramble','Rolling Number','Speech Balloon / Callout',
+        if style not in ('Linked Callout','Data Card','Analysis Panel / Counter','Text Reveal','Planar Overlay','Scramble Title','Terminal Scramble','Digital Glitch Text','Particle Assembly','Matrix Assembly','Video Inside Text','3D Text Carousel','Electric Text','Audio Wave Typography','Shutter Slice','Rolling Number','Speech Balloon / Callout',
                          'Equalizer 3-Band','Equalizer 12-Band','Equalizer LED','Equalizer Radial','Equalizer Mirror'):
             QMessageBox.information(self,'Select an effect','This effect does not have specialized settings.')
             return
@@ -2921,6 +2957,46 @@ class MainWindow(QMainWindow):
                 terminal_colors[key]=edit;form.addRow(label+':',box)
             hint=QLabel('The decoded text stays fixed while a short leading edge cycles through symbols. Use Audio reaction in the effects timeline for band, intensity and smoothing. Audio also changes the scramble flicker, without changing the reveal timing.')
             dlg.resize(570,650)
+        elif style in TITLE_SETTINGS:
+            new_controls = {}
+            for key, label, default, low, high in TITLE_SETTINGS[style]:
+                if isinstance(default, str):
+                    widget = fixed_combo(low, str(ev.get(key, default)))
+                else:
+                    widget = spin_int(low, high, int(ev.get(key, default)))
+                new_controls[key] = widget
+                form.addRow(label, widget)
+            hint=QLabel('Use the timeline for text, position, size, color, duration and audio reaction. These controls adjust the animation itself.')
+            dlg.resize(540, 450)
+        elif style == 'Digital Glitch Text':
+            intensity=spin_int(0,100,int(ev.get('glitch_intensity',60)))
+            slices=spin_int(1,24,int(ev.get('glitch_slices',8)))
+            corruption=spin_int(0,100,int(ev.get('glitch_corruption',35)))
+            split=spin_int(0,60,int(ev.get('glitch_split',10)))
+            rate=spin_int(1,90,int(ev.get('glitch_rate',14)))
+            glitch_a=QLineEdit(str(ev.get('glitch_color_a','#59F0FF')))
+            glitch_b=QLineEdit(str(ev.get('glitch_color_b','#FF5FCF')))
+            for label,widget in [('Base glitch intensity (%):',intensity),('Slice count:',slices),('Character corruption (%):',corruption),('RGB split (px at 1280p):',split),('Glitch bursts / second:',rate),('Split color A:',glitch_a),('Split color B:',glitch_b)]:
+                form.addRow(label,widget)
+            hint=QLabel('The main event color remains the readable text color. Audio reaction in the effects timeline increases the burst strength; with Audio = Off it still glitches periodically.')
+        elif style == 'Particle Assembly':
+            duration=spin_double(.05,120,float(ev.get('particle_duration',1.1)),2,.1)
+            density=spin_int(10,100,int(ev.get('particle_density',55)))
+            psize=spin_int(1,20,int(ev.get('particle_size',3)))
+            spread=spin_int(10,500,int(ev.get('particle_spread',140)))
+            jitter=spin_int(0,100,int(ev.get('particle_jitter',20)))
+            for label,widget in [('Assemble / disperse duration (s):',duration),('Particle density (%):',density),('Particle size (px at 1280p):',psize),('Spawn spread (px at 1280p):',spread),('Particle jitter (%):',jitter)]:
+                form.addRow(label,widget)
+            hint=QLabel('Particles form the text near the start, hold the readable shape, and automatically disperse again near the end of the same event. Audio reaction makes the cloud shimmer without changing timing.')
+        elif style == 'Matrix Assembly':
+            duration=spin_double(.05,120,float(ev.get('matrix_duration',1.8)),2,.1)
+            trail=spin_int(0,16,int(ev.get('matrix_trail',6)))
+            fall=spin_int(1,40,int(ev.get('matrix_fall',12)))
+            rate=spin_int(1,120,int(ev.get('matrix_rate',26)))
+            rain=QLineEdit(str(ev.get('matrix_rain_color','#69F35A')))
+            for label,widget in [('Lock-in duration (s):',duration),('Trail characters:',trail),('Fall distance (character heights):',fall),('Character changes / sec:',rate),('Rain color:',rain)]:
+                form.addRow(label,widget)
+            hint=QLabel('Random code falls vertically and locks into the final text. The main event color controls the finished readable text; Rain color controls the falling code.')
         elif style in ('Scramble Title','Rolling Number'):
             anim_duration=spin_double(.05,120,float(ev.get('scramble_duration',1.5)),2,.1)
             anim_order=fixed_combo(['Left to right','Right to left','Random'],str(ev.get('scramble_order','Left to right')))
@@ -3007,6 +3083,21 @@ class MainWindow(QMainWindow):
             ev['text']=title.text()
         if style == 'Terminal Scramble':
             pass
+        elif style in TITLE_SETTINGS:
+            ev.update({key: (widget.currentText() if isinstance(default, str) else widget.value()) for key, label, default, low, high in TITLE_SETTINGS[style] for widget in [new_controls[key]]})
+        elif style == 'Digital Glitch Text':
+            ev.update(glitch_intensity=intensity.value(),glitch_slices=slices.value(),
+                      glitch_corruption=corruption.value(),glitch_split=split.value(),
+                      glitch_rate=rate.value(),glitch_color_a=glitch_a.text().strip(),
+                      glitch_color_b=glitch_b.text().strip())
+        elif style == 'Particle Assembly':
+            ev.update(particle_duration=duration.value(),particle_density=density.value(),
+                      particle_size=psize.value(),particle_spread=spread.value(),
+                      particle_jitter=jitter.value())
+        elif style == 'Matrix Assembly':
+            ev.update(matrix_duration=duration.value(),matrix_trail=trail.value(),
+                      matrix_fall=fall.value(),matrix_rate=rate.value(),
+                      matrix_rain_color=rain.text().strip())
         elif style.startswith('Equalizer'):
             from PySide6.QtGui import QColor as _Color
             edits=[entry.text().strip() for entry in colors]
@@ -3078,8 +3169,8 @@ class MainWindow(QMainWindow):
                           'Industrial Warning Frame','Horizontal Line','Vertical Line')
         is_text=style in ('Text Overlay','Pop Open','Side Slam','Stamp','Slide in',
                           'Beat punch','Wobble','Glitch','Neon tag','Echo Typography',
-                          'Word Storm','Corner Label','Scrolling Ticker','Text Reveal','Scramble Title','Terminal Scramble','Rolling Number','Speech Balloon / Callout')
-        self.composite_edit_button.setVisible(style.startswith('Beat: ') or style in ('Clock','Linked Callout','Data Card','Analysis Panel / Counter','Text Reveal','Planar Overlay','Scramble Title','Terminal Scramble','Rolling Number','Speech Balloon / Callout','Equalizer 3-Band','Equalizer 12-Band','Equalizer LED','Equalizer Radial','Equalizer Mirror'))
+                          'Word Storm','Corner Label','Scrolling Ticker','Text Reveal','Scramble Title','Terminal Scramble','Digital Glitch Text','Particle Assembly','Matrix Assembly','Video Inside Text','3D Text Carousel','Electric Text','Audio Wave Typography','Shutter Slice','Rolling Number','Speech Balloon / Callout')
+        self.composite_edit_button.setVisible(style.startswith('Beat: ') or style in ('Clock','Linked Callout','Data Card','Analysis Panel / Counter','Text Reveal','Planar Overlay','Scramble Title','Terminal Scramble','Digital Glitch Text','Particle Assembly','Matrix Assembly','Video Inside Text','3D Text Carousel','Electric Text','Audio Wave Typography','Shutter Slice','Rolling Number','Speech Balloon / Callout','Equalizer 3-Band','Equalizer 12-Band','Equalizer LED','Equalizer Radial','Equalizer Mirror'))
         self.typography_panel.setVisible(is_text)
         self.frame_panel.setVisible(is_frame)
         self.line_panel.setVisible(is_line)
@@ -3121,6 +3212,7 @@ class MainWindow(QMainWindow):
             'Text Overlay': 'YOUR TEXT', 'Pop Open': 'POP!', 'Side Slam': 'SLAM!', 'Slide in': 'GO!',
             'Beat punch': 'HIT!', 'Neon tag': 'ALERT', 'Comic Burst': 'BOOM!',
             'Echo Typography': 'ECHO', 'Word Storm': 'BREAK FREE',
+            'Digital Glitch Text': 'SYSTEM ERROR', 'Particle Assembly': 'AFTER PARTY', 'Matrix Assembly': 'ACCESS GRANTED',
             'Radar Sweep': 'TARGET', 'Animated Arrows': 'GO!',
             'Speedometer HUD': 'SPEED', 'Warning Meter': 'WARNING',
             'Scanning HUD': 'SCANNING', 'Arrow Impact': 'IMPACT!',
@@ -3166,6 +3258,22 @@ class MainWindow(QMainWindow):
                       scramble_subtitle_color='#ACACAC',scramble_gap=32,
                       scramble_revolutions=5,fade_in=0.0,fade_out=0.35,
                       end=round(start+4.5,3))
+        if style in TITLE_SETTINGS:
+            ev.update({key: default for key, label, default, low, high in TITLE_SETTINGS[style]})
+            ev.update(text='AFTERPARTY', size=190 if style == 'Video Inside Text' else 110, color='#F5F8FF', fade_in=.15, fade_out=.2, end=round(start+4,3))
+        if style == 'Digital Glitch Text':
+            ev.update(x=50,y=50,color='#F4F7FF',font_family='Anton',glitch_intensity=60,
+                      glitch_slices=8,glitch_corruption=35,glitch_split=10,glitch_rate=14,
+                      glitch_color_a='#59F0FF',glitch_color_b='#FF5FCF',fade_in=0,fade_out=.18,
+                      end=round(start+3.5,3))
+        if style == 'Particle Assembly':
+            ev.update(x=50,y=50,color='#F5F8FF',font_family='Anton',particle_duration=1.1,
+                      particle_density=55,particle_size=3,particle_spread=140,particle_jitter=20,
+                      fade_in=0,fade_out=.18,end=round(start+3.8,3))
+        if style == 'Matrix Assembly':
+            ev.update(x=50,y=50,color='#D8F7C4',font_family='Consolas',matrix_duration=1.8,
+                      matrix_trail=6,matrix_fall=12,matrix_rate=26,matrix_rain_color='#69F35A',
+                      fade_in=0,fade_out=.18,end=round(start+4.0,3))
         if style == 'Planar Overlay':
             from .planar import DEFAULT_QUAD
             ev.update(quad=[list(v) for v in DEFAULT_QUAD],planar_font_size=88,color='#DCE5F0',fade_in=0,fade_out=0,end=min(start+5,float(self.project.get('duration') or start+5)))
@@ -3188,7 +3296,7 @@ class MainWindow(QMainWindow):
                 ev.update(eq_color_mode='Single color',eq_bass_color='#FF5279',
                           eq_mid_color='#42D6FF',eq_high_color='#E9DA5F',eq_segments=14)
         self.project.setdefault('events', []).append(ev)
-        if style in ('Equalizer 3-Band','Equalizer 12-Band','Equalizer LED','Equalizer Radial','Equalizer Mirror','Beat Heart') and not self._audio_bands_current():
+        if style in ('Equalizer 3-Band','Equalizer 12-Band','Equalizer LED','Equalizer Radial','Equalizer Mirror','Beat Heart','Audio Wave Typography') and not self._audio_bands_current():
             self.analyze_bands()
         self.refresh_event_table()
         self.preview.update()

@@ -209,6 +209,56 @@ def _mix(i: int, salt: int = 0) -> float:
     return (n & 0xffffff) / float(0xffffff)
 
 
+@lru_cache(maxsize=96)
+def _sample_text_particles(text: str, family: str, px: int, density: int):
+    lines = [line for line in str(text).splitlines()] or ['TEXT']
+    font = _font(family, max(8, int(px)))
+    fm = QFontMetricsF(font)
+    line_h = max(1.0, fm.height() * 1.12)
+    widths = [max(1.0, fm.horizontalAdvance(line or ' ')) for line in lines]
+    canvas_w = max(32, int(max(widths) + px * 4))
+    canvas_h = max(32, int(line_h * len(lines) + px * 3))
+    img = QImage(canvas_w, canvas_h, QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(0)
+    painter = QPainter(img)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        painter.setPen(color('#ffffff'))
+        painter.setFont(font)
+        top = (canvas_h - line_h * len(lines)) / 2
+        for li, line in enumerate(lines):
+            text_w = fm.horizontalAdvance(line or ' ')
+            left = (canvas_w - text_w) / 2
+            baseline = top + li * line_h + fm.ascent()
+            painter.drawText(QPointF(left, baseline), line)
+    finally:
+        painter.end()
+    # QImage.pixel returns packed ARGB. QColor(int) treats it as opaque RGB.
+    # Read the actual alpha byte so transparent background never becomes dots.
+    step = max(2, int(round(8 - clamp(density / 100.0) * 5)))
+    points = []
+    for yy in range(step//2, canvas_h, step):
+        for xx in range(step//2, canvas_w, step):
+            if ((img.pixel(xx, yy) >> 24) & 255) >= 100:
+                points.append((xx - canvas_w / 2.0, yy - canvas_h / 2.0))
+    # Uniformly thin the entire glyph mask, rather than truncating top rows.
+    limit = 6500
+    if len(points) > limit:
+        points = [points[int(i*len(points)/limit)] for i in range(limit)]
+    return tuple(points), float(canvas_w), float(canvas_h)
+
+
+def _text_lines(text: str):
+    lines = [line.rstrip() for line in str(text).splitlines()]
+    return lines if lines else ['']
+
+
+def _rand_char(seed: int, tick: int, index: int):
+    chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@#$%&*+-=<>?/\\'
+    slot = int(_mix(seed + tick * 977 + index * 37, tick + index) * len(chars)) % len(chars)
+    return chars[slot]
+
+
 def _motion_words(p, w, h, t, project, style, line, o):
     sf = min(w/1280, h/720)
     size = max(16, float(o.get('lyric_size', 72))*sf)
@@ -266,6 +316,98 @@ def _motion_words(p, w, h, t, project, style, line, o):
                   backing=(style=='Ransom Note'))
 
 
+def _draw_kinetic_lyrics(p, w, h, t, project, o):
+    from .kinetic_lyrics import phrase_at
+    group, shown = phrase_at(project.get('words', []), t,
+                            project.get('lyric_segments', []),
+                            o.get('kinetic_timing', 'Phrase build'),
+                            int(clamp(int(o.get('kinetic_words', 6)), 2, 9)))
+    if not shown:
+        return
+    sf = min(w/1280, h/720)
+    base = max(12, float(o.get('lyric_size', 72))*sf)
+    fam = o.get('lyric_font', 'Anton')
+    normal = o.get('lyric_color', '#F8F9FF')
+    highlight = o.get('highlight_color', '#D9FA37')
+    preset = o.get('kinetic_style', 'Dynamic')
+    variation = {'Minimal': .30, 'Dynamic': .80, 'Chaotic': 1.25}.get(preset, .80)
+    rotation = clamp(float(o.get('kinetic_rotation', 65))/100)
+    seed = int(round(float(group[0]['t0'])*1000)) + int(group[0].get('line',0))*997
+    rng = lambda i, salt: _mix(seed + i*137, salt)
+    source = o.get('kinetic_audio', 'Beat')
+    if source == 'Beat':
+        energy, _ = pulse(t, float(project.get('bpm',120)), float(project.get('t0',0)), .23)
+    elif source == 'Off':
+        energy = 0.0
+    else:
+        energy = energy_at(project.get('audio_envelopes'), t, source, .08)
+    react = clamp(energy)*clamp(float(o.get('kinetic_strength',55))/100)
+    # Compose the entire phrase once in stable reading order. Future words
+    # reserve space but are never painted before their cue starts.
+    rows = []
+    i = 0
+    while i < len(group):
+        remaining = len(group)-i
+        n = 1 if remaining == 1 else (3 if remaining >= 5 and rng(i,31) > .5 else 2)
+        if remaining == 3 and rng(i,32) > .45:
+            n = 3
+        row = []
+        for j in range(i, i+n):
+            word = str(group[j]['w'])
+            weight = 1 + variation*(rng(j,3)-.35)
+            if j == 0 or (len(word) >= 5 and rng(j,4) > .55):
+                weight *= 1 + .65*variation
+            px = base*weight
+            angle = (rng(j,5)-.5)*34*variation*rotation
+            # A deliberately vertical short word is a typographic accent.
+            if preset != 'Minimal' and rotation > .35 and len(word) <= 5 and rng(j,6) > .78:
+                angle = (90 if rng(j,7) > .5 else -90)*rotation
+            _, tw, th = _text_path(word, fam, px)
+            a = math.radians(angle)
+            bw = abs(tw*math.cos(a))+abs(th*math.sin(a))
+            bh = abs(tw*math.sin(a))+abs(th*math.cos(a))
+            row.append((j, word, px, angle, bw, bh))
+        rows.append(row)
+        i += n
+    gap = base*.24
+    row_gap = base*.14
+    row_widths = [sum(x[4] for x in row)+gap*(len(row)-1) for row in rows]
+    row_heights = [max(x[5] for x in row) for row in rows]
+    full_w = max(row_widths)
+    full_h = sum(row_heights)+row_gap*(len(rows)-1)
+    fit = min(1.0, w*.76/max(1,full_w), h*.64/max(1,full_h))
+    # Full-screen composition, independent of subtitle baseline. Vary its
+    # placement slightly per phrase while reserving a safe border.
+    cx = w*(.46+.08*rng(0,40))
+    cy = h*(.45+.10*rng(0,41))
+    y = cy-full_h*fit/2
+    for ri,row in enumerate(rows):
+        rw, rh = row_widths[ri], row_heights[ri]
+        # Alternate aligned edges to avoid the look of ordinary centered lines.
+        align = rng(ri,42)
+        x = cx-full_w*fit/2 + (full_w-rw)*fit*align
+        for j,word,px,angle,bw,bh in row:
+            tx, ty = x+bw*fit/2, y+rh*fit/2
+            x += (bw+gap)*fit
+            if j not in shown:
+                continue
+            wd = group[j]
+            local = max(0,t-float(wd['t0']))
+            live = float(wd['t0']) <= t < float(wd['t1'])
+            enter = ease_out_cubic(local/.18)
+            # Different entrances, settled by the end of each short reveal.
+            direction = int(rng(j,50)*4) % 4
+            dx = (-1 if direction == 0 else 1 if direction == 1 else 0)*base*.75*(1-enter)*variation
+            dy = (-1 if direction == 2 else 1 if direction == 3 else 0)*base*.6*(1-enter)*variation
+            zoom = (.65+.35*enter) + (math.sin(local*22)*math.exp(-local*11)*.19*variation if live else 0)
+            zoom *= 1 + (.15 if live else .035)*react
+            tilt = angle + (rng(j,51)-.5)*35*(1-enter)*variation*rotation
+            draw_text(p, word, tx+dx*fit, ty+dy*fit, px, fam,
+                      highlight if live else normal, opacity=(.25+.75*enter) if live else .92,
+                      scale=fit*zoom, tilt=tilt)
+        y += (rh+row_gap)*fit
+
+
 def _draw_lyrics(p: QPainter, w: int, h: int, t: float, project: dict):
     o = project.get('options', {})
     style = o.get('lyric_style', 'Karaoke line')
@@ -276,6 +418,13 @@ def _draw_lyrics(p: QPainter, w: int, h: int, t: float, project: dict):
         if float(seg.get('start',0)) <= t < float(seg.get('end',0)):
             style = seg.get('style', style)
     if style == 'Off':
+        return
+    if style in ('Word Tunnel','Screen Takeover'):
+        from .typography_extra import draw_lyric
+        draw_lyric(p,w,h,t,project,o,style)
+        return
+    if style == 'Kinetic Lyrics':
+        _draw_kinetic_lyrics(p, w, h, t, project, o)
         return
     if style in ('Word Explosion','Ransom Note','Word Avalanche','Comic Impact'):
         adjusted_t = t
@@ -488,7 +637,7 @@ MOTION_STUDIO_STYLES = (
     'Warning Stripes', 'Lightning Bolts', 'Glitch Blocks', 'Film Burn',
     'Animated Arrows', 'Echo Typography', 'Word Storm', 'Starfield Rush',
     'Halftone Burst', 'Kinetic Grid',
-    'Scramble Title', 'Terminal Scramble', 'Rolling Number', 'Speech Balloon / Callout',
+    'Scramble Title', 'Terminal Scramble', 'Digital Glitch Text', 'Particle Assembly', 'Matrix Assembly', 'Video Inside Text','3D Text Carousel','Electric Text','Audio Wave Typography','Shutter Slice', 'Rolling Number', 'Speech Balloon / Callout',
     'Speedometer HUD', 'Warning Meter', 'Scanning HUD', 'Arrow Impact',
     'Heartbeat', 'Rotary Mechanism',
     'Equalizer 3-Band', 'Equalizer 12-Band', 'Equalizer LED', 'Equalizer Radial', 'Equalizer Mirror', 'Beat Heart',
@@ -531,7 +680,16 @@ def _draw_motion_studio(p, w, h, t, event, project, kind):
     react_value = 0.0
     if react_band != 'Off':
         react_value = clamp(energy_at(project.get('audio_envelopes'), t, react_band, float(event.get('audio_smooth', 0.12))))
-    if kind == 'Analysis Panel / Counter':
+    if kind in ('3D Text Carousel','Electric Text','Audio Wave Typography','Shutter Slice'):
+        from .typography_extra import draw_title
+        draw_title(p,w,h,t,event,project,kind,base,effect_font,cstr,local,d,react_value,seed,sf)
+    elif kind == 'Digital Glitch Text':
+        _draw_digital_glitch_text_local(p, label, event, base, effect_font, cstr, local, react_value, seed, sf)
+    elif kind == 'Particle Assembly':
+        _draw_particle_assembly_local(p, label, event, base, effect_font, cstr, local, d, react_value, seed, sf)
+    elif kind == 'Matrix Assembly':
+        _draw_matrix_assembly_local(p, label, event, base, effect_font, cstr, local, react_value, seed, sf)
+    elif kind == 'Analysis Panel / Counter':
         # Values are defined by the effect timeline; no inferred data is claimed.
         a=float(event.get('counter_from',0)); b=float(event.get('counter_to',100))
         transition=max(.001,float(event.get('counter_duration',1.5)))
@@ -1271,6 +1429,164 @@ def _draw_terminal_scramble(p, w, h, t, event, project):
         p.restore()
 
 
+
+
+def _draw_digital_glitch_text_local(p: QPainter, label: str, event: dict, base: float,
+                                    effect_font: str, cstr: str, local: float,
+                                    react_value: float, seed: int, sf: float):
+    lines = _text_lines(label or 'SYSTEM ERROR')
+    size = max(10.0, base)
+    font = _font(effect_font, size)
+    fm = QFontMetricsF(font)
+    line_h = fm.height() * 1.08
+    widths = [fm.horizontalAdvance(line or ' ') for line in lines]
+    total_h = line_h * len(lines)
+    max_w = max(widths) if widths else 1.0
+    strength = clamp(float(event.get('glitch_intensity', 60)) / 100.0)
+    audio_strength = clamp(float(event.get('audio_strength', 65)) / 100.0)
+    motion = clamp(.35 + .45 * (math.sin(local * max(1.0, float(event.get('glitch_rate', 14))) * math.tau * .37) * .5 + .5) + .9 * react_value * audio_strength)
+    glitch = clamp(strength * motion)
+    slices = max(1, int(event.get('glitch_slices', 8)))
+    corruption = clamp(float(event.get('glitch_corruption', 35)) / 100.0) * glitch
+    split = float(event.get('glitch_split', 10)) * sf * glitch
+    tick = int(local * max(1.0, float(event.get('glitch_rate', 14))))
+    alt_a = str(event.get('glitch_color_a', '#59F0FF'))
+    alt_b = str(event.get('glitch_color_b', '#FF5FCF'))
+
+    def corrupt(src: str, offset: int):
+        out = []
+        for idx, ch in enumerate(src):
+            if ch.isspace():
+                out.append(ch)
+            elif _mix(seed + offset + idx * 131, tick + idx) < corruption:
+                out.append(_rand_char(seed + offset, tick, idx))
+            else:
+                out.append(ch)
+        return ''.join(out)
+
+    for li, line in enumerate(lines):
+        cy = -total_h / 2 + li * line_h + line_h / 2
+        clean = line or ' '
+        draw_text(p, clean, 0, cy, size, effect_font, cstr, outline='#081727', opacity=.94)
+        if glitch <= 1e-5:
+            continue
+        for tint, sign, offset in ((alt_a, -1, 17), (alt_b, 1, 53)):
+            shifted = corrupt(clean, offset)
+            p.save()
+            for band in range(slices):
+                if _mix(seed + band * 41 + li * 103, tick) < .18:
+                    continue
+                slice_h = line_h / max(1, min(slices, 12))
+                top = cy - line_h / 2 + band * slice_h - 2 * sf
+                clip = QRectF(-max_w / 2 - abs(split) - 40 * sf, top, max_w + abs(split) * 2 + 80 * sf, slice_h + 4 * sf)
+                p.save()
+                p.setClipRect(clip)
+                jitter = ((_mix(seed + band * 197 + li * 29, tick + 9) - .5) * 2.0) * split * (1.2 + .6 * glitch)
+                draw_text(p, shifted, sign * split + jitter, cy,
+                          size, effect_font, tint, outline=tint,
+                          opacity=.18 + .42 * glitch)
+                p.restore()
+            p.restore()
+        if glitch > .2:
+            draw_text(p, clean, 0, cy, size, effect_font, cstr, outline='#081727', opacity=.72 + .18 * (1.0 - glitch))
+
+
+
+def _draw_particle_assembly_local(p: QPainter, label: str, event: dict, base: float,
+                                  effect_font: str, cstr: str, local: float,
+                                  duration_total: float, react_value: float,
+                                  seed: int, sf: float):
+    label = label or 'AFTER PARTY'
+    size = max(10.0, base)
+    density = max(10, int(event.get('particle_density', 55)))
+    points, box_w, box_h = _sample_text_particles(label, effect_font, 128, density)
+    scale = size / 128.0
+    if not points:
+        return
+    animate = min(duration_total / 2, max(.05, float(event.get('particle_duration', 1.1))))
+    in_phase = ease_out_cubic(clamp(local / animate))
+    out_phase = ease_out_cubic(clamp((duration_total - local) / animate))
+    formed = min(in_phase, out_phase)
+    spread = float(event.get('particle_spread', 140)) * sf
+    particle_size = max(1.0, float(event.get('particle_size', 3)) * sf)
+    jitter_amt = clamp(float(event.get('particle_jitter', 20)) / 100.0) * size * .22
+    music = react_value * clamp(float(event.get('audio_strength', 65)) / 100.0)
+    p.setPen(Qt.PenStyle.NoPen)
+    for i, (tx, ty) in enumerate(points):
+        tx, ty = tx * scale, ty * scale
+        angle = math.tau * _mix(seed + i * 17, 1)
+        radius = spread * (.35 + 1.15 * _mix(seed + i * 23, 2))
+        sx = tx + math.cos(angle) * radius
+        sy = ty + math.sin(angle) * radius
+        x = sx + (tx - sx) * formed
+        y = sy + (ty - sy) * formed
+        if jitter_amt > 0:
+            wiggle = (1.0 - formed) + formed * music * .12
+            x += (_mix(seed + i * 31, int(local * 31)) - .5) * 2.0 * jitter_amt * wiggle
+            y += (_mix(seed + i * 37, int(local * 29) + 11) - .5) * 2.0 * jitter_amt * wiggle
+        alpha = clamp(.24 + .76 * formed)
+        p.setBrush(color(cstr, alpha))
+        r = particle_size * (.75 + .7 * _mix(seed + i * 19, 7)) * (1.0 + .35 * music)
+        p.drawEllipse(QRectF(x - r / 2, y - r / 2, r, r))
+
+
+
+def _draw_matrix_assembly_local(p: QPainter, label: str, event: dict, base: float,
+                                effect_font: str, cstr: str, local: float,
+                                react_value: float, seed: int, sf: float):
+    lines = _text_lines(label or 'ACCESS GRANTED')
+    size = max(10.0, base * .92)
+    font = _font(effect_font or 'Consolas', size, False)
+    font.setStyleHint(QFont.StyleHint.Monospace)
+    fm = QFontMetricsF(font)
+    cell = max(fm.horizontalAdvance(ch) for ch in 'MW@#0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ ') + 1.5 * sf
+    line_h = fm.height() * 1.12
+    total_h = line_h * len(lines)
+    max_cols = max((len(line) for line in lines), default=1)
+    total_w = max_cols * cell
+    chars = []
+    for li, line in enumerate(lines):
+        baseline = -total_h / 2 + li * line_h + fm.ascent()
+        row_w = len(line) * cell
+        left = -row_w / 2
+        for ci, ch in enumerate(line):
+            if ch == ' ':
+                continue
+            chars.append((li, ci, ch, left + (ci + .5) * cell, baseline))
+    if not chars:
+        return
+    duration = max(.05, float(event.get('matrix_duration', 1.8)))
+    trail = max(0, int(event.get('matrix_trail', 6)))
+    fall = max(1.0, float(event.get('matrix_fall', 12)) * line_h)
+    rate = max(1.0, float(event.get('matrix_rate', 26)))
+    rain = str(event.get('matrix_rain_color', '#69F35A'))
+    audio_strength = clamp(float(event.get('audio_strength', 65)) / 100.0)
+    music = react_value * audio_strength
+    p.setFont(font)
+    for n, (_, _, ch, x, baseline) in enumerate(chars):
+        delay = duration * .78 * (n / max(1, len(chars) - 1))
+        char_phase = ease_out_cubic(clamp((local - delay) / max(.06, duration * .34)))
+        if char_phase >= 1.0:
+            resolved = ch
+            if music > .65 and _mix(seed + n * 41, int(local * rate)) > .985:
+                resolved = _rand_char(seed, int(local * rate), n)
+            p.setPen(color(cstr, .95))
+            p.drawText(QPointF(x - fm.horizontalAdvance(resolved) / 2, baseline), resolved)
+            continue
+        head_y = baseline - fall * (1.0 - char_phase)
+        if trail <= 0:
+            glyph = _rand_char(seed, int(local * rate), n)
+            p.setPen(color(rain, .8 * (.25 + .75 * char_phase)))
+            p.drawText(QPointF(x - fm.horizontalAdvance(glyph) / 2, head_y), glyph)
+            continue
+        for k in range(trail):
+            trail_y = head_y - k * line_h * .85
+            alpha = clamp((1.0 - k / max(1, trail)) * (.25 + .75 * max(char_phase, .18)))
+            glyph = _rand_char(seed + k * 83, int(local * rate) + k, n)
+            p.setPen(color(rain, alpha))
+            p.drawText(QPointF(x - fm.horizontalAdvance(glyph) / 2, trail_y), glyph)
+
+
 def _draw_scramble_effect(p: QPainter, w: int, h: int, t: float, event: dict, project: dict):
     """Two-line title or independent digit reels. Same timestamps in preview and export."""
     start = float(event.get('start', 0))
@@ -1380,6 +1696,10 @@ def _draw_event_inner(p: QPainter, w: int, h: int, t: float, event: dict, projec
     y = h * float(event.get('y', 50))/100
     size = float(event.get('size', 85)) * sf
     kind = event.get('style', 'Stamp')
+    if kind == 'Video Inside Text':
+        from .typography_extra import draw_video_text
+        draw_video_text(p,w,h,t,event,project)
+        return
     if kind == 'Clock':
         _draw_clock(p, w, h, t, event, project)
         return
@@ -1466,6 +1786,9 @@ def _draw_event(p: QPainter, w: int, h: int, t: float, event: dict, project: dic
     """Apply optional time-based motion around the event's actual X/Y anchor."""
     start = float(event.get('start', 0)); end = float(event.get('end', start))
     if not (start <= t < end):
+        return
+    if event.get('style') == 'Video Inside Text':
+        _draw_event_inner(p,w,h,t,event,project)
         return
     # Scale every selected preset around its placement anchor using cached audio envelopes.
     reactive_scale, reactive_energy = reaction_transform(event, project, t)
@@ -1648,7 +1971,7 @@ def _draw_media_image(p, w, h, t, layer, img, project=None):
         p.drawImage(rect,tinted(tint))
     p.restore()
 
-def paint_effects(p: QPainter, width: int, height: int, t: float, project: dict):
+def paint_effects(p: QPainter, width: int, height: int, t: float, project: dict, source_frame=None):
     """Draw only transparent foreground pixels; leaves caller's background untouched."""
     if width < 2 or height < 2:
         return
@@ -1656,6 +1979,8 @@ def paint_effects(p: QPainter, width: int, height: int, t: float, project: dict)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
     p.setClipRect(0, 0, width, height)
+    if source_frame is not None:
+        project = dict(project, _typography_source=source_frame)
     _draw_beats(p, width, height, t, project)
     _draw_lyrics(p, width, height, t, project)
     _paint_media_layers(p, width, height, t, project)

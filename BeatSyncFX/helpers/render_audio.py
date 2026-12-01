@@ -46,6 +46,7 @@ def prepare_render_tempo(project,ffmpeg,status=None):
 
 def needs_audio_analysis(project):
     return any(e.get('style') in ('Equalizer 3-Band', 'Equalizer 12-Band', 'Equalizer LED', 'Equalizer Radial', 'Equalizer Mirror', 'Beat Heart')
+               or (e.get('style') == 'Audio Wave Typography' and e.get('wave_source','Spectrum') == 'Spectrum')
                or e.get('audio_react', 'Off') != 'Off'
                for e in project.get('events', [])) or any(
                    fx.get('enabled', True) and fx.get('source', 'Bass') != 'Beat'
