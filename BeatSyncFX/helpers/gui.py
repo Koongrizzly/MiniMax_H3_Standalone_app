@@ -1099,22 +1099,6 @@ class MainWindow(QMainWindow):
         lyric_actions.addWidget(button('Remove selected', self.remove_words))
         note = QLabel('Changes to a word do not retime other words. Hidden cues can be restored, or permanently removed. Use Add word for missing lyrics.')
         note.setWordWrap(True); layout.addWidget(note)
-        segment_box = QGroupBox('Segment styles — override the global style only in selected time ranges')
-        layout.addWidget(segment_box)
-        seg_layout = QVBoxLayout(segment_box)
-        help_seg = QLabel('Select one or more word rows, then assign a style to their time range. Every other section keeps the global style. Set global Style = Off if you want text ONLY in assigned segments. Segments can also be edited below.')
-        help_seg.setWordWrap(True); seg_layout.addWidget(help_seg)
-        seg_buttons = QHBoxLayout(); seg_layout.addLayout(seg_buttons)
-        self.segment_style = fixed_combo(['Off','Karaoke line','Word pop','Beat bounce','Type-on','Word Explosion','Ransom Note','Word Avalanche','Comic Impact','Kinetic Lyrics','Word Tunnel','Screen Takeover'],'Word Explosion')
-        seg_buttons.addWidget(self.segment_style,1)
-        seg_buttons.addWidget(button('Assign to selected words',self.add_lyric_segment))
-        seg_buttons.addWidget(button('Remove segment',self.remove_lyric_segment))
-        self.segment_table = QTableWidget(0,3)
-        self.segment_table.setHorizontalHeaderLabels(['Start (s)','End (s)','Style'])
-        self.segment_table.horizontalHeader().setSectionResizeMode(2,QHeaderView.ResizeMode.Stretch)
-        self.segment_table.setMinimumHeight(135)
-        self.segment_table.itemChanged.connect(self.update_lyric_segment)
-        seg_layout.addWidget(self.segment_table)
         opt = QGroupBox('Lyric animation'); layout.addWidget(opt)
         form = QFormLayout(opt)
         self.lyric_style = fixed_combo(['Off','Karaoke line','Word pop','Beat bounce','Type-on','Word Explosion','Ransom Note','Word Avalanche','Comic Impact','Kinetic Lyrics','Word Tunnel','Screen Takeover'],'Karaoke line')
@@ -1134,9 +1118,9 @@ class MainWindow(QMainWindow):
                               (self.lyric_font,'lyric_font','combo')]:
             self._bind_opt(ctl,key,typ)
 
-        kinetic_box = QGroupBox('Kinetic Lyrics — typography settings')
-        layout.addWidget(kinetic_box)
-        kform = QFormLayout(kinetic_box)
+        self.kinetic_box = QGroupBox('Kinetic Lyrics — typography settings')
+        layout.addWidget(self.kinetic_box)
+        kform = QFormLayout(self.kinetic_box)
         self.kinetic_style = fixed_combo(['Minimal','Dynamic','Chaotic'], 'Dynamic')
         self.kinetic_timing = fixed_combo(['Phrase build','Strict word timing'], 'Phrase build')
         self.kinetic_words = spin_int(2, 9, 6)
@@ -1155,6 +1139,25 @@ class MainWindow(QMainWindow):
         knote = QLabel('Phrase build retains earlier words only during active cues in the same composition. Strict timing shows only current words. Both respect segment boundaries and hidden cues. Uses the lyric font, size and colors above.')
         knote.setWordWrap(True)
         kform.addRow(knote)
+
+        segment_box = QGroupBox('Segment styles — override the global style only in selected time ranges')
+        layout.addWidget(segment_box)
+        seg_layout = QVBoxLayout(segment_box)
+        help_seg = QLabel('Select one or more word rows, then assign a style to their time range. Every other section keeps the global style. Set global Style = Off if you want text ONLY in assigned segments. Segments can also be edited below.')
+        help_seg.setWordWrap(True); seg_layout.addWidget(help_seg)
+        seg_buttons = QHBoxLayout(); seg_layout.addLayout(seg_buttons)
+        self.segment_style = fixed_combo(['Off','Karaoke line','Word pop','Beat bounce','Type-on','Word Explosion','Ransom Note','Word Avalanche','Comic Impact','Kinetic Lyrics','Word Tunnel','Screen Takeover'],'Word Explosion')
+        seg_buttons.addWidget(self.segment_style,1)
+        seg_buttons.addWidget(button('Assign to selected words',self.add_lyric_segment))
+        seg_buttons.addWidget(button('Remove segment',self.remove_lyric_segment))
+        self.segment_table = QTableWidget(0,3)
+        self.segment_table.setHorizontalHeaderLabels(['Start (s)','End (s)','Style'])
+        self.segment_table.horizontalHeader().setSectionResizeMode(2,QHeaderView.ResizeMode.Stretch)
+        self.segment_table.setMinimumHeight(135)
+        self.segment_table.itemChanged.connect(self.update_lyric_segment)
+        seg_layout.addWidget(self.segment_table)
+        self.segment_style.currentTextChanged.connect(self._update_kinetic_visibility)
+        self._update_kinetic_visibility()
 
         self.source_toggle = button('▶  Show source lyrics / Whisper transcription tools', self.toggle_source_tools)
         layout.addWidget(self.source_toggle)
@@ -1625,8 +1628,19 @@ class MainWindow(QMainWindow):
             self._update_bpm_status()
         self.preview.update()
 
+    def _update_kinetic_visibility(self, *_):
+        if not hasattr(self, 'kinetic_box'):
+            return
+        active = (self.lyric_style.currentText() == 'Kinetic Lyrics'
+                  or self.segment_style.currentText() == 'Kinetic Lyrics'
+                  or any(seg.get('style') == 'Kinetic Lyrics'
+                         for seg in self.project.get('lyric_segments', [])))
+        self.kinetic_box.setVisible(active)
+
     def change_option(self,key,value):
         self.project['options'][key]=value
+        if key == 'lyric_style':
+            self._update_kinetic_visibility()
         self.preview.update()
 
     def _refresh_controls(self):
@@ -2496,6 +2510,7 @@ class MainWindow(QMainWindow):
             for j,v in enumerate((seg['start'],seg['end'],seg['style'])):
                 table.setItem(i,j,QTableWidgetItem(str(v)))
         table.blockSignals(False)
+        self._update_kinetic_visibility()
 
     def update_lyric_segment(self,item):
         segs=self.project.setdefault('lyric_segments',[])
@@ -2509,6 +2524,7 @@ class MainWindow(QMainWindow):
             if j==2 and value not in [self.segment_style.itemText(k) for k in range(self.segment_style.count())]: raise ValueError()
             segs[i][key]=value
         except ValueError: self.refresh_lyric_segments()
+        self._update_kinetic_visibility()
         self.preview.update()
 
     def refresh_word_table(self):
