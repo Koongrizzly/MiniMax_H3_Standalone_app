@@ -1,58 +1,47 @@
 from __future__ import annotations
-import json, os, sys, subprocess, time, socket, urllib.request, urllib.parse, re, uuid, html, shutil, hashlib, tempfile, threading, zipfile, copy
+import json, os, sys, subprocess, time, socket, urllib.request, re, uuid, html, shutil, hashlib, tempfile, threading, zipfile, importlib.util, copy, math
+import urllib.parse
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QProcess, QTimer, QEvent, QUrl, QSizeF, Signal, QLockFile, QProcessEnvironment, QThread
-from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
-from PySide6.QtGui import QDesktopServices, QTextCursor, QPainter, QColor, QBrush, QPixmap, QIcon
+from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QTimer, QEvent, QUrl, QSizeF, Signal
+from PySide6.QtGui import QDesktopServices, QTextCursor, QPainter, QColor, QBrush, QPixmap, QIcon, QKeySequence, QShortcut
 
-try:
-    from PySide6.QtWebEngineWidgets import QWebEngineView
-    from PySide6.QtWebEngineCore import QWebEnginePage
-except Exception:
+# FrameVision imports this module only after its QApplication is already running.
+# Qt WebEngine/Multimedia can initialize native subsystems during import, so
+# embedded mode deliberately skips them and uses the existing fallbacks.
+_FRAMEVISION_EMBEDDED_IMPORT = os.environ.get("FRAMEVISION_MINIMAX_EMBEDDED_IMPORT", "") == "1"
+
+# When embedded in FrameVision, Qt WebEngine must already have been imported
+# before FrameVision created QApplication.  If those modules are present in
+# sys.modules, it is safe to reuse them here.  Otherwise keep the old embedded
+# safeguard and show the friendly Prompt Builder fallback instead of attempting
+# a late WebEngine initialization.
+_FRAMEVISION_WEBENGINE_PRELOADED = (
+    "PySide6.QtWebEngineWidgets" in sys.modules
+    and "PySide6.QtWebEngineCore" in sys.modules
+)
+
+if (not _FRAMEVISION_EMBEDDED_IMPORT) or _FRAMEVISION_WEBENGINE_PRELOADED:
+    try:
+        from PySide6.QtWebEngineWidgets import QWebEngineView
+        from PySide6.QtWebEngineCore import QWebEnginePage
+    except Exception:
+        QWebEngineView = None
+        QWebEnginePage = None
+else:
     QWebEngineView = None
     QWebEnginePage = None
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
-    QGroupBox, QLabel, QPushButton, QComboBox, QSpinBox, QDoubleSpinBox, QInputDialog,
-    QPlainTextEdit, QLineEdit, QFileDialog, QMessageBox, QTabWidget, QTabBar, QScrollArea,
+    QGroupBox, QLabel, QPushButton, QComboBox, QSpinBox, QDoubleSpinBox,
+    QPlainTextEdit, QLineEdit, QFileDialog, QMessageBox, QTabWidget, QScrollArea,
     QCheckBox, QListWidget, QListWidgetItem, QFrame, QTreeWidget, QTreeWidgetItem,
     QHeaderView, QMenu, QSplitter, QSlider, QProgressBar, QGraphicsView, QGraphicsScene,
-    QDialog, QDialogButtonBox, QAbstractItemView, QLayout, QSizePolicy
+    QDialog, QDialogButtonBox, QAbstractItemView, QLayout, QSizePolicy, QInputDialog, QProgressDialog
 )
 
-try:
-    from .minimax_timeline import TimelineTab
-except ImportError:
-    from minimax_timeline import TimelineTab
-
-try:
-    from .minimax_telegram_remote import GrizzlyTelegramRemote, load_config as load_telegram_config, save_config as save_telegram_config
-except ImportError:
-    from minimax_telegram_remote import GrizzlyTelegramRemote, load_config as load_telegram_config, save_config as save_telegram_config
-
 ROOT = Path(__file__).resolve().parents[1]
-# Runtime utilities live alongside helpers at the portable application root.
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-from runtime.minimax_batch_import import normalize_spec as _batch_normalize_spec
-PYTHON = ROOT / "environments" / ".minimax_h3_int4" / "python.exe"
-PRESET_DIR = ROOT / "presets" / "setsave"
-DEFAULT_OUTPUT_DIR = ROOT / "output"
-DEFAULT_LORA_DIR = ROOT / "models" / "minimax_h3" / "loras"
-LOG_DIR = ROOT / "logs"
-APP_ICON = ROOT / "assets" / "grizzlymax-app.ico"
-
-APP_UPDATE_REPO = "Koongrizzly/MiniMax_H3_Standalone_app"
-APP_UPDATE_PAGE = f"https://github.com/{APP_UPDATE_REPO}"
-APP_UPDATE_ZIP = f"https://api.github.com/repos/{APP_UPDATE_REPO}/zipball"
-APP_UPDATE_STATE = PRESET_DIR / "minimax_h3_update_state.json"
-APP_UPDATE_EXCLUDED_TOP = {"environments", "models", "output", "logs", "jobs", ".git"}
-APP_UPDATE_EXCLUDED_PREFIXES = {"presets/setsave", "h3_prompt_builder/.runtime"}
-FILE_DIALOG_HISTORY = PRESET_DIR / "minimax_file_dialog_history.json"
-TELEGRAM_CONFIG_FILE = PRESET_DIR / "minimax_h3_telegram.json"
-
 SUPPORTED_CHECKPOINT_REPO = "koongrizzly/MiniMax_H3_int4_W4A8_ConvRot_Pruned"
 SUPPORTED_CHECKPOINT_SUBDIR = "diffusion_models"
 SUPPORTED_CHECKPOINT_API = (
@@ -71,72 +60,97 @@ ARIA2_DOWNLOAD_URL = (
 ARIA2_ARCHIVE_SHA256 = "67d015301eef0b612191212d564c5bb0a14b5b9c4796b76454276a4d28d9b288"
 
 
-def _dialog_start_dir(key: str, preferred: str | Path | None = None, fallback: str | Path | None = None) -> str:
-    """Return a useful persistent start folder for QFileDialog."""
-    for candidate in (preferred,):
-        if candidate:
-            try:
-                q = Path(str(candidate)).expanduser()
-                if q.is_file():
-                    q = q.parent
-                if q.is_dir():
-                    return str(q)
-            except Exception:
-                pass
+PYTHON = ROOT / "environments" / ".minimax_h3_int4" / "python.exe"
+PRESET_DIR = ROOT / "presets" / "setsave"
+DEFAULT_OUTPUT_DIR = ROOT / "output"
+DEFAULT_LORA_DIR = ROOT / "models" / "minimax_h3" / "loras"
+LORA_STATE_FILE = PRESET_DIR / "minimax_h3_loras.json"
+LOG_DIR = ROOT / "logs"
+
+APP_UPDATE_REPO = "Koongrizzly/MiniMax_H3_Standalone_app"
+APP_UPDATE_PAGE = f"https://github.com/{APP_UPDATE_REPO}"
+APP_UPDATE_ZIP = f"https://codeload.github.com/{APP_UPDATE_REPO}/zip/refs/heads/main"
+APP_UPDATE_STATE = PRESET_DIR / "minimax_h3_update_state.json"
+APP_UPDATE_EXCLUDED_TOP = {"environments", "models", "output", "logs", "jobs", ".git", "beatsyncfx", "beatsyncfx_fv"}
+APP_UPDATE_EXCLUDED_PREFIXES = {"presets/setsave", "h3_prompt_builder/.runtime"}
+
+
+_BG_REMOVE_HELPER = None
+_BG_REMOVE_HELPER_ERROR = ""
+
+
+def _load_background_helper():
+    global _BG_REMOVE_HELPER, _BG_REMOVE_HELPER_ERROR
+    if _BG_REMOVE_HELPER is not None:
+        return _BG_REMOVE_HELPER
+    candidates = [
+        ROOT / "helpers" / "background.py",
+        Path(__file__).resolve().with_name("background.py"),
+    ]
+    for candidate in candidates:
+        try:
+            if not candidate.is_file():
+                continue
+            spec = importlib.util.spec_from_file_location("fv_background_helper_gui", str(candidate))
+            if spec is None or spec.loader is None:
+                continue
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _BG_REMOVE_HELPER = module
+            _BG_REMOVE_HELPER_ERROR = ""
+            return module
+        except Exception as exc:
+            _BG_REMOVE_HELPER_ERROR = str(exc)
+    if not _BG_REMOVE_HELPER_ERROR:
+        _BG_REMOVE_HELPER_ERROR = "helpers/background.py was not found"
+    return None
+
+
+def _prepare_ref2va_reference_images(paths, out_dir: Path):
+    prepared = []
+    notes = []
+    helper = _load_background_helper()
+    if helper is None:
+        return list(paths), [(_BG_REMOVE_HELPER_ERROR or "background helper unavailable")]
+    models_dir = Path(helper.ROOT) / "models" / "bg"
+    modnet = helper.OnnxModel(helper._modnet_model_path(models_dir), "MODNet")
+    biref = helper.OnnxModel(helper._birefnet_model_path(models_dir), "BiRefNet")
+    if modnet.is_available():
+        engine = "modnet"
+        engine_label = "MODNet"
+    elif biref.is_available():
+        engine = "birefnet"
+        engine_label = "BiRefNet"
+    else:
+        return list(paths), [f"No MODNet/BiRefNet model found in {models_dir}"]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for item in list(paths or []):
+        source = Path(str(item)).expanduser().resolve()
+        cached = out_dir / f"{source.stem}_cutout.png"
+        try:
+            if cached.is_file() and cached.stat().st_mtime >= source.stat().st_mtime:
+                prepared.append(str(cached))
+                notes.append(f"{source.name}: {engine_label} cached cutout")
+                continue
+        except Exception:
+            pass
+        try:
+            produced = helper.remove_background_file(str(source), engine=engine, mode="keep_subject", feather=6, out_dir=str(out_dir))
+            prepared.append(str(produced))
+            notes.append(f"{source.name}: {engine_label} cutout")
+        except Exception as exc:
+            prepared.append(str(source))
+            notes.append(f"{source.name}: background removal failed ({exc}); using original reference")
+    return prepared, notes
+
+
+if not _FRAMEVISION_EMBEDDED_IMPORT:
     try:
-        if FILE_DIALOG_HISTORY.is_file():
-            data = json.loads(FILE_DIALOG_HISTORY.read_text(encoding="utf-8"))
-            folders = data.get("folders", {}) if isinstance(data, dict) else {}
-            for candidate in (folders.get(key), data.get("last_folder")):
-                if candidate and Path(candidate).is_dir():
-                    return str(Path(candidate))
+        from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
+        from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
     except Exception:
-        pass
-    try:
-        q = Path(str(fallback or ROOT)).expanduser()
-        if q.is_file():
-            q = q.parent
-        if q.is_dir():
-            return str(q)
-    except Exception:
-        pass
-    return str(ROOT)
-
-
-def _remember_dialog_folder(key: str, selected: str | Path) -> None:
-    if not selected:
-        return
-    try:
-        q = Path(str(selected)).expanduser()
-        folder = q if q.is_dir() else q.parent
-        if not folder.is_dir():
-            return
-        data = {}
-        if FILE_DIALOG_HISTORY.is_file():
-            try:
-                data = json.loads(FILE_DIALOG_HISTORY.read_text(encoding="utf-8"))
-            except Exception:
-                data = {}
-        if not isinstance(data, dict):
-            data = {}
-        folders = data.get("folders")
-        if not isinstance(folders, dict):
-            folders = {}
-        folders[key] = str(folder)
-        data["folders"] = folders
-        data["last_folder"] = str(folder)
-        PRESET_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = FILE_DIALOG_HISTORY.with_suffix(FILE_DIALOG_HISTORY.suffix + ".tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        tmp.replace(FILE_DIALOG_HISTORY)
-    except Exception:
-        pass
-
-
-try:
-    from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
-    from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
-except Exception:
+        QMediaPlayer = QAudioOutput = QGraphicsVideoItem = None
+else:
     QMediaPlayer = QAudioOutput = QGraphicsVideoItem = None
 
 try:
@@ -211,10 +225,21 @@ except Exception:
     pynvml = None
 
 QUEUE_FILE = PRESET_DIR / "minimax_h3_queue.json"
+# Developer-only switch: False restores the embedded MiniMax queue for testing.
+USE_FRAMEVISION_QUEUE = True
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from runtime.ffmpeg_tools import BIN_DIR as FFMPEG_BIN_DIR, tool_path as ffmpeg_tool_path, tools_ready as ffmpeg_tools_ready, bundle_current as ffmpeg_bundle_current
+try:
+    from runtime.ffmpeg_tools import BIN_DIR as FFMPEG_BIN_DIR, tool_path as ffmpeg_tool_path, tools_ready as ffmpeg_tools_ready
+except Exception:
+    # Fresh FrameVision bootstrap: the MiniMax repository/runtime may not exist yet.
+    # Keep the embedded GUI importable so the one-click installer can be shown.
+    FFMPEG_BIN_DIR = ROOT / "presets" / "bin"
+    def ffmpeg_tool_path(name):
+        return FFMPEG_BIN_DIR / str(name)
+    def ffmpeg_tools_ready():
+        return all((FFMPEG_BIN_DIR / name).is_file() for name in ("ffmpeg.exe", "ffprobe.exe", "ffplay.exe"))
 
 
 def _hud_color(value, yellow_at=None, orange_at=None, red_at=None):
@@ -243,112 +268,11 @@ def _hud_rate(bytes_per_sec):
     return f"{v/1024:.0f} KB/s", v/(1024**2)
 
 
-class HardwareMonitor(QThread):
-    """One serial sampler; no hardware APIs or subprocess waits on the GUI thread."""
-    sampled = Signal(object)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._condition = threading.Condition()
-        self._enabled = False
-        self._stopping = False
-
-    def set_enabled(self, enabled):
-        with self._condition:
-            self._enabled = bool(enabled)
-            self._condition.notify_all()
-
-    def stop(self):
-        with self._condition:
-            self._stopping = True
-            self._condition.notify_all()
-
-    def run(self):
-        handle = None
-        initialized = False
-        next_sample = next_fallback = next_nvml = 0.0
-        last_net = None
-        last_net_t = time.monotonic()
-        gpu = None
-        try:
-            while True:
-                with self._condition:
-                    while not self._stopping:
-                        delay = next_sample - time.monotonic()
-                        if self._enabled and delay <= 0:
-                            break
-                        self._condition.wait(delay if self._enabled else None)
-                    if self._stopping:
-                        return
-                now = time.monotonic()
-                if handle is None and pynvml is not None and now >= next_nvml:
-                    next_nvml = now + 30.0
-                    try:
-                        if not initialized:
-                            pynvml.nvmlInit()
-                            initialized = True
-                        if pynvml.nvmlDeviceGetCount() > 0:
-                            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-                    except Exception:
-                        handle = None
-                if handle is not None:
-                    try:
-                        mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
-                        gpu = (mem.used / 1024**3, mem.total / 1024**3,
-                               int(pynvml.nvmlDeviceGetUtilizationRates(handle).gpu),
-                               int(pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU)))
-                    except Exception:
-                        handle = None
-                        gpu = None
-                if handle is None and now >= next_fallback:
-                    # Preserve monitoring on systems without NVML, but never
-                    # spawn at log-output frequency or overlap subprocesses.
-                    next_fallback = now + 10.0
-                    try:
-                        out = subprocess.check_output([
-                            'nvidia-smi',
-                            '--query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu',
-                            '--format=csv,noheader,nounits'], stderr=subprocess.DEVNULL,
-                            text=True, timeout=0.8,
-                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-                        vals = [float(v.strip()) for v in out.strip().splitlines()[0].split(',')]
-                        gpu = (vals[0] / 1024, vals[1] / 1024, int(vals[2]), int(vals[3]))
-                    except Exception:
-                        gpu = None
-                data = {'gpu': gpu}
-                if psutil is not None:
-                    try:
-                        vm = psutil.virtual_memory()
-                        data['memory'] = ((vm.total - vm.available) / 1024**3, vm.total / 1024**3, vm.percent)
-                        data['cpu'] = float(psutil.cpu_percent(interval=None))
-                        cur = psutil.net_io_counters()
-                        stamp = time.monotonic()
-                        if last_net is not None:
-                            dt = max(0.1, stamp - last_net_t)
-                            data['network'] = (max(0, cur.bytes_recv - last_net.bytes_recv) / dt,
-                                               max(0, cur.bytes_sent - last_net.bytes_sent) / dt)
-                        last_net, last_net_t = cur, stamp
-                    except Exception:
-                        pass
-                with self._condition:
-                    if self._stopping:
-                        return
-                    if self._enabled:
-                        self.sampled.emit(data)
-                # A full interval after completion prevents catch-up bursts.
-                next_sample = time.monotonic() + 1.5
-        finally:
-            if initialized:
-                try:
-                    pynvml.nvmlShutdown()
-                except Exception:
-                    pass
-
-
 class SystemHud(QLabel):
     """Compact always-visible system HUD inspired by the user's FrameVision monitor."""
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._minimax_owner = parent
         self.setObjectName("systemHud")
         self.setTextFormat(Qt.TextFormat.RichText)
         self.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignHCenter)
@@ -364,41 +288,51 @@ class SystemHud(QLabel):
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setToolTip("Live GPU VRAM/load/temperature, DDR RAM, CPU load, network traffic above 100 KB/s, and local date/time.")
-        self._monitor_enabled = False
-        self._hardware_cache = {}
-        self._monitor = HardwareMonitor(self)
-        self._monitor.sampled.connect(self._cache_sample)
-        # Start once. A disabled HUD parks this thread on a condition variable.
-        self._monitor.start()
+        self._last_net = None
+        self._last_net_t = time.monotonic()
+        self._nvml_handle = None
+        if pynvml is not None:
+            try:
+                pynvml.nvmlInit()
+                if pynvml.nvmlDeviceGetCount() > 0:
+                    self._nvml_handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+            except Exception:
+                self._nvml_handle = None
+        if psutil is not None:
+            try:
+                psutil.cpu_percent(interval=None)
+                self._last_net = psutil.net_io_counters()
+            except Exception:
+                pass
         self.timer = QTimer(self)
         self.timer.setInterval(1500)
         self.timer.timeout.connect(self.refresh)
+        self.timer.start()
+        self.refresh()
 
-    def set_monitoring_enabled(self, enabled):
-        self._monitor_enabled = bool(enabled)
-        self._monitor.set_enabled(enabled)
-        if enabled:
-            self.timer.start()
-            self.refresh()
-        else:
-            self.timer.stop()
-
-    def _cache_sample(self, data):
-        if self._monitor_enabled:
-            self._hardware_cache = data
-
-    def shutdown(self):
-        self.set_monitoring_enabled(False)
-        self._monitor.stop()
-        # Never destroy a running QThread. Hardware calls are serial and the
-        # only subprocess has a bounded timeout; no forced thread termination.
-        self._monitor.wait()
+    def _gpu(self):
+        if self._nvml_handle is not None and pynvml is not None:
+            try:
+                mem = pynvml.nvmlDeviceGetMemoryInfo(self._nvml_handle)
+                util = pynvml.nvmlDeviceGetUtilizationRates(self._nvml_handle).gpu
+                temp = pynvml.nvmlDeviceGetTemperature(self._nvml_handle, pynvml.NVML_TEMPERATURE_GPU)
+                return mem.used/(1024**3), mem.total/(1024**3), int(util), int(temp)
+            except Exception:
+                pass
+        try:
+            out = subprocess.check_output([
+                "nvidia-smi",
+                "--query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu",
+                "--format=csv,noheader,nounits"
+            ], stderr=subprocess.DEVNULL, text=True, timeout=0.8).strip().splitlines()[0]
+            vals=[x.strip() for x in out.split(',')]
+            return float(vals[0])/1024.0, float(vals[1])/1024.0, int(float(vals[2])), int(float(vals[3]))
+        except Exception:
+            return None
 
     def refresh(self):
-        if not self._monitor_enabled:
-            return
         parts=[]
-        gpu=self._hardware_cache.get('gpu')
+        gpu=self._gpu()
         if gpu:
             used,total,util,temp=gpu
             fill=(used/total*100.0) if total else 0
@@ -409,25 +343,40 @@ class SystemHud(QLabel):
         else:
             parts.append("GPU : N/A")
 
-        memory = self._hardware_cache.get('memory')
-        if memory is not None:
-            used, total, percent = memory
-            parts.append(f"DDR {used:.1f}/{total:.0f} {percent:.0f}%")
+        if psutil is not None:
+            try:
+                vm=psutil.virtual_memory(); used=(vm.total-vm.available)/(1024**3); total=vm.total/(1024**3)
+                parts.append(f"DDR {used:.1f}/{total:.0f} {vm.percent:.0f}%")
+            except Exception:
+                parts.append("DDR N/A")
+            try:
+                cpu=float(psutil.cpu_percent(interval=None))
+                parts.append("CPU " + _hud_span(f"{cpu:.0f}%", _hud_color(cpu,None,85,95)))
+            except Exception:
+                parts.append("CPU N/A")
+            try:
+                now_t=time.monotonic(); cur=psutil.net_io_counters()
+                if self._last_net is not None:
+                    dt=max(0.1, now_t-self._last_net_t)
+                    dl=max(0,cur.bytes_recv-self._last_net.bytes_recv)/dt
+                    ul=max(0,cur.bytes_sent-self._last_net.bytes_sent)/dt
+                    # Only display a direction when it exceeds 100 KB/s.
+                    if dl > 100*1024:
+                        txt,mbs=_hud_rate(dl); parts.append("DL " + _hud_span(txt, _hud_color(mbs,10,50,95)))
+                    if ul > 100*1024:
+                        txt,mbs=_hud_rate(ul); parts.append("UL " + _hud_span(txt, _hud_color(mbs,10,50,95)))
+                self._last_net=cur; self._last_net_t=now_t
+            except Exception:
+                pass
         else:
-            parts.append('DDR N/A')
-        cpu = self._hardware_cache.get('cpu')
-        parts.append('CPU N/A' if cpu is None else 'CPU ' + _hud_span(f'{cpu:.0f}%', _hud_color(cpu,None,85,95)))
-        for label, rate in zip(('DL', 'UL'), self._hardware_cache.get('network', ())):
-            if rate > 100 * 1024:
-                txt, mbs = _hud_rate(rate)
-                parts.append(label + ' ' + _hud_span(txt, _hud_color(mbs,10,50,95)))
+            parts.extend(["DDR N/A","CPU N/A"])
 
         # Keep the active generation visible in the HUD on every tab.
         try:
             # SystemHud is placed inside an intermediate central widget, so parent()
             # is not necessarily the MiniMax main window. window() reliably returns
             # the top-level application window that owns the live queue state.
-            window = self.window()
+            window = self._minimax_owner or self.window()
             job = None
             current_id = getattr(window, "current_job_id", None)
             if current_id and hasattr(window, "_job_by_id"):
@@ -443,8 +392,7 @@ class SystemHud(QLabel):
                 # Step counters belong only to the sampling stage. Once sampling
                 # finishes and the job moves on to VAE/audio decode, muxing, etc.,
                 # do not keep displaying the stale final "4/4" value.
-                if (phase.lower() in ("sampling", "upscaling")
-                        and step_now is not None and step_total):
+                if phase.lower() == "sampling" and step_now is not None and step_total:
                     detail += f" {step_now}/{step_total}"
                 if progress is not None:
                     detail += f" {int(progress)}%"
@@ -559,95 +507,6 @@ class ImagePreviewDialog(QDialog):
         event.accept()
 
 
-class VideoFullscreenDialog(QDialog):
-    """Fullscreen view of the shared preview player with its own transport controls."""
-    def __init__(self, owner):
-        super().__init__(owner)
-        self.owner = owner
-        self.setWindowTitle("Fullscreen preview")
-        self.setModal(False)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(8, 8, 8, 8)
-        lay.setSpacing(8)
-
-        self.scene = QGraphicsScene(self)
-        self.view = ZoomVideoView(self)
-        self.view.setScene(self.scene)
-        self.video_item = QGraphicsVideoItem()
-        self.video_item.setSize(QSizeF(1920, 1080))
-        self.scene.addItem(self.video_item)
-        lay.addWidget(self.view, 1)
-
-        transport = QHBoxLayout()
-        self.play_btn = QPushButton("Play / Pause")
-        self.stop_btn = QPushButton("Stop")
-        self.repeat_box = QCheckBox("Repeat")
-        self.exit_btn = QPushButton("Exit fullscreen")
-        self.play_btn.clicked.connect(owner._preview_toggle)
-        self.stop_btn.clicked.connect(owner.media_player.stop)
-        self.repeat_box.setChecked(owner.preview_repeat.isChecked())
-        self.repeat_box.toggled.connect(owner.preview_repeat.setChecked)
-        owner.preview_repeat.toggled.connect(self.repeat_box.setChecked)
-        self.exit_btn.clicked.connect(self.close)
-        transport.addWidget(self.play_btn)
-        transport.addWidget(self.stop_btn)
-        transport.addWidget(self.repeat_box)
-        transport.addStretch(1)
-        transport.addWidget(self.exit_btn)
-        lay.addLayout(transport)
-
-        seekrow = QHBoxLayout()
-        self.slider = QSlider(Qt.Orientation.Horizontal)
-        self.slider.setRange(0, max(0, int(owner.media_player.duration())))
-        self.slider.sliderMoved.connect(owner.media_player.setPosition)
-        self.time_label = QLabel("00:00 / 00:00")
-        self.time_label.setMinimumWidth(105)
-        seekrow.addWidget(self.slider, 1)
-        seekrow.addWidget(self.time_label)
-        lay.addLayout(seekrow)
-
-        owner.media_player.positionChanged.connect(self._position_changed)
-        owner.media_player.durationChanged.connect(self._duration_changed)
-
-    @staticmethod
-    def _fmt(ms):
-        sec = max(0, int(ms) // 1000)
-        return f"{sec//60:02d}:{sec%60:02d}"
-
-    def _duration_changed(self, duration):
-        self.slider.setRange(0, max(0, int(duration)))
-        self._position_changed(self.owner.media_player.position())
-
-    def _position_changed(self, position):
-        if not self.slider.isSliderDown():
-            self.slider.setValue(int(position))
-        self.time_label.setText(
-            f"{self._fmt(position)} / {self._fmt(self.owner.media_player.duration())}"
-        )
-
-    def open_fullscreen(self):
-        self.repeat_box.setChecked(self.owner.preview_repeat.isChecked())
-        self._duration_changed(self.owner.media_player.duration())
-        self.owner.media_player.setVideoOutput(self.video_item)
-        self.showFullScreen()
-        QTimer.singleShot(0, self.view.reset_view)
-
-    def closeEvent(self, event):
-        try:
-            self.owner.media_player.setVideoOutput(self.owner.video_item)
-            QTimer.singleShot(0, self.owner.preview_view.reset_view)
-        except Exception:
-            pass
-        super().closeEvent(event)
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Escape:
-            self.close()
-            event.accept()
-            return
-        super().keyPressEvent(event)
-
-
 # MiniMax H3 fixed resolution presets. Most combo labels are the exact generation
 # dimensions. The familiar 1280 x 720 label is intentionally mapped to MiniMax's
 # valid 704p tensor size (1280 x 704); 720 is not divisible by 32.
@@ -657,6 +516,7 @@ RESOLUTION_PRESETS = {
     "576 × 320":  {"16:9": (576, 320),  "9:16": (320, 576),  "1:1": (320, 320)},
     "736 × 384":  {"16:9": (736, 384),  "9:16": (384, 736),  "1:1": (384, 384)},
     "832 × 448":  {"16:9": (832, 448),  "9:16": (448, 832),  "1:1": (448, 448)},
+    "832 × 480":  {"16:9": (832, 480),  "9:16": (480, 832),  "1:1": (480, 480)},
     "960 × 544":  {"16:9": (960, 544),  "9:16": (544, 960),  "1:1": (544, 544)},
     "1024 × 576": {"16:9": (1024, 576), "9:16": (576, 1024), "1:1": (576, 576)},
     "1152 × 640": {"16:9": (1152, 640), "9:16": (640, 1152), "1:1": (640, 640)},
@@ -665,36 +525,21 @@ RESOLUTION_PRESETS = {
     "1600 × 896": {"16:9": (1600, 896), "9:16": (896, 1600), "1:1": (896, 896)},
     "1920 × 1088":{"16:9": (1920, 1088),"9:16": (1088, 1920),"1:1": (1088, 1088)},
 }
-# Exact 21:9 (7:3) presets. All dimensions stay on MiniMax's 32-pixel grid.
 WIDESCREEN_21_9_PRESETS = {
     "Low — 896 × 384": (896, 384),
     "Medium — 1344 × 576": (1344, 576),
     "High — 1792 × 768": (1792, 768),
 }
-# experimental dreamverse switch: set True to expose Dreamverse in this GUI
-# and enable its native bridge requests. Kept off for public releases.
-EXPERIMENTAL_DREAMVERSE_SWITCH = False
 
-DEFAULT_RESOLUTION = "832 × 448"
+DEFAULT_RESOLUTION = "832 × 480"
 NORMAL_FRAME_MAX = 719   # last H3 native-grid value below 30 seconds (29.958 s at 24 FPS)
 EXPERIMENTAL_FRAME_MAX = 2385  # last H3 native-grid value at/below 100 seconds (99.375 s at 24 FPS)
-FRAME_PRESETS = list(range(22, NORMAL_FRAME_MAX + 1, 17))
-EXPERIMENTAL_FRAME_PRESETS = list(range(22, EXPERIMENTAL_FRAME_MAX + 1, 17))
+FRAME_PRESETS = sorted(set(list(range(22, NORMAL_FRAME_MAX + 1, 17)) + [480]))
+EXPERIMENTAL_FRAME_PRESETS = sorted(set(list(range(22, EXPERIMENTAL_FRAME_MAX + 1, 17)) + [480]))
 SAMPLERS = [
     "euler", "euler_cfg_pp", "euler_ancestral", "euler_ancestral_cfg_pp",
-    "heun", "heunpp2", "exp_heun_2_x0", "exp_heun_2_x0_sde",
-    "dpm_2", "dpm_2_ancestral", "lms", "dpm_fast", "dpm_adaptive",
-    "dpmpp_2s_ancestral", "dpmpp_2s_ancestral_cfg_pp",
-    "dpmpp_sde", "dpmpp_sde_gpu",
-    "dpmpp_2m", "dpmpp_2m_cfg_pp", "dpmpp_2m_sde", "dpmpp_2m_sde_gpu",
-    "dpmpp_2m_sde_heun", "dpmpp_2m_sde_heun_gpu",
-    "dpmpp_3m_sde", "dpmpp_3m_sde_gpu",
-    "ddpm", "lcm", "ipndm", "ipndm_v", "deis", "cfgpp_ud10_ab",
-    "res_multistep", "res_multistep_cfg_pp",
-    "res_multistep_ancestral", "res_multistep_ancestral_cfg_pp",
-    "gradient_estimation", "gradient_estimation_cfg_pp",
-    "er_sde", "seeds_2", "seeds_3", "sa_solver", "sa_solver_pece",
-    "ddim", "uni_pc", "uni_pc_bh2"
+    "heun", "heunpp2", "dpm_2", "dpm_2_ancestral", "dpmpp_2m",
+    "dpmpp_2m_sde", "dpmpp_3m_sde", "ddim", "uni_pc", "uni_pc_bh2"
 ]
 SCHEDULERS = ["simple", "normal", "karras", "exponential", "sgm_uniform", "ddim_uniform", "beta", "linear_quadratic", "kl_optimal"]
 MODEL_FILTER = "SafeTensors (*.safetensors);;All files (*)"
@@ -758,11 +603,9 @@ class FileRow(QWidget):
         self.thumb.setToolTip(path)
 
     def browse(self):
-        start = _dialog_start_dir("images", self.path(), ROOT)
+        start = self.path() or str(ROOT)
         p, _ = QFileDialog.getOpenFileName(self, "Select file", start, self.filter)
-        if p:
-            _remember_dialog_folder("images", p)
-            self.edit.setText(p)
+        if p: self.edit.setText(p)
 
     def _ensure_preview_dialog(self):
         if self.preview_dialog is None:
@@ -799,11 +642,10 @@ class VideoPathRow(QWidget):
         c = QPushButton("Clear"); c.clicked.connect(self.edit.clear)
         lay.addWidget(self.edit, 1); lay.addWidget(b); lay.addWidget(c)
     def browse(self):
-        start = _dialog_start_dir("videos", self.edit.text().strip(), ROOT)
+        start = self.edit.text().strip() or str(ROOT)
+        if Path(start).is_file(): start = str(Path(start).parent)
         p, _ = QFileDialog.getOpenFileName(self, "Select source video to continue", start, "Video (*.mp4 *.mov *.mkv *.webm *.avi)")
-        if p:
-            _remember_dialog_folder("videos", p)
-            self.edit.setText(p)
+        if p: self.edit.setText(p)
     def path(self): return self.edit.text().strip()
 
 
@@ -817,17 +659,16 @@ class LoraPathRow(QWidget):
         lay.addWidget(self.edit, 1); lay.addWidget(b); lay.addWidget(c)
     def browse(self):
         DEFAULT_LORA_DIR.mkdir(parents=True, exist_ok=True)
-        start = _dialog_start_dir("loras", self.edit.text().strip(), DEFAULT_LORA_DIR)
+        start = self.edit.text().strip()
+        if start and Path(start).is_file(): start = str(Path(start).parent)
+        elif not start: start = str(DEFAULT_LORA_DIR)
         p, _ = QFileDialog.getOpenFileName(self, "Select MiniMax H3 LoRA", start, MODEL_FILTER)
-        if p:
-            _remember_dialog_folder("loras", p)
-            self.edit.setText(p)
+        if p: self.edit.setText(p)
     def path(self): return self.edit.text().strip()
 
 
 class ModelPathRow(QWidget):
     """Optional model override: one safetensors file OR a folder containing it."""
-    file_selected = Signal(str)
     def __init__(self, placeholder, parent=None):
         super().__init__(parent)
         lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0)
@@ -837,16 +678,11 @@ class ModelPathRow(QWidget):
         bc = QPushButton("Clear"); bc.clicked.connect(self.edit.clear)
         lay.addWidget(self.edit, 1); lay.addWidget(bf); lay.addWidget(bd); lay.addWidget(bc)
     def browse_file(self):
-        p, _ = QFileDialog.getOpenFileName(self, "Select checkpoint", _dialog_start_dir("models", self.edit.text().strip(), ROOT), MODEL_FILTER)
-        if p:
-            _remember_dialog_folder("models", p)
-            self.edit.setText(p)
-            self.file_selected.emit(p)
+        p, _ = QFileDialog.getOpenFileName(self, "Select checkpoint", str(ROOT), MODEL_FILTER)
+        if p: self.edit.setText(p)
     def browse_folder(self):
-        p = QFileDialog.getExistingDirectory(self, "Select model folder", _dialog_start_dir("models", self.edit.text().strip(), ROOT))
-        if p:
-            _remember_dialog_folder("models", p)
-            self.edit.setText(p)
+        p = QFileDialog.getExistingDirectory(self, "Select model folder", str(ROOT))
+        if p: self.edit.setText(p)
     def path(self): return self.edit.text().strip()
 
 
@@ -859,10 +695,8 @@ class FolderRow(QWidget):
         c = QPushButton("Clear"); c.clicked.connect(self.edit.clear)
         lay.addWidget(self.edit, 1); lay.addWidget(b); lay.addWidget(c)
     def browse(self):
-        p = QFileDialog.getExistingDirectory(self, "Select folder", _dialog_start_dir("folders", self.edit.text().strip(), ROOT))
-        if p:
-            _remember_dialog_folder("folders", p)
-            self.edit.setText(p)
+        p = QFileDialog.getExistingDirectory(self, "Select folder", self.edit.text().strip() or str(ROOT))
+        if p: self.edit.setText(p)
     def path(self): return self.edit.text().strip()
 
 
@@ -963,8 +797,8 @@ class RefList(QWidget):
             top.addWidget(desc)
         if self.ordered_slots:
             up = QPushButton("Move up"); down = QPushButton("Move down")
-            up.setToolTip("Move selected RefMod one slot earlier. Visual slots map to <Subject 1>, <Subject 2>, ...")
-            down.setToolTip("Move selected RefMod one slot later.")
+            up.setToolTip("Move selected reference one slot earlier. Visual slots map to <Subject 1>, <Subject 2>, ...")
+            down.setToolTip("Move selected reference one slot later.")
             up.clicked.connect(lambda: self._move_selected(-1))
             down.clicked.connect(lambda: self._move_selected(1))
             top.addWidget(up); top.addWidget(down)
@@ -1036,7 +870,7 @@ class RefList(QWidget):
             item = self.list.item(index)
             path = str(item.data(Qt.ItemDataRole.UserRole))
             item.setText(f"#{index + 1}  {Path(path).name}")
-            item.setToolTip(f"Selected RefMod slot {index + 1}\n{path}\n"
+            item.setToolTip(f"Selected reference slot {index + 1}\n{path}\n"
                             "Visual <Video>/<Picture> numbering depends on reference kind. "
                             "The worker prints exact marker assignments in the log.")
 
@@ -1062,9 +896,7 @@ class RefList(QWidget):
             QMessageBox.information(self, "Reference limit", f"Maximum {self.max_items} items in this group."); return
         low_filter = self.filt.lower()
         history_key = "ref_audio" if "audio" in low_filter else ("ref_videos" if "video" in low_filter else "ref_images")
-        paths, _ = QFileDialog.getOpenFileNames(self, "Add references", _dialog_start_dir(history_key, fallback=ROOT), self.filt)
-        if paths:
-            _remember_dialog_folder(history_key, paths[0])
+        paths, _ = QFileDialog.getOpenFileNames(self, "Add references", str(ROOT), self.filt)
         existing = {self.list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.list.count())}
         for p in paths:
             if self.list.count() >= self.max_items: break
@@ -1106,6 +938,19 @@ class RefList(QWidget):
         self.list.clear()
         for p in (vals or [])[:self.max_items]: self.list.addItem(self._make_item(str(p)))
         self._refresh_slot_labels()
+
+
+class _MiniMaxFullscreenShell(QMainWindow):
+    def __init__(self, owner, host):
+        super().__init__(host, Qt.WindowType.Window)
+        self.owner = owner
+        self.setWindowTitle("MiniMax H3 — Fullscreen")
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+        self.escape = QShortcut(QKeySequence("Esc"), self)
+        self.escape.setContext(Qt.ShortcutContext.WindowShortcut)
+        self.escape.activated.connect(owner._leave_minimax_fullscreen)
+    def closeEvent(self, event):
+        event.ignore(); self.owner._leave_minimax_fullscreen()
 
 
 def _human_bytes(value):
@@ -1224,10 +1069,7 @@ class SupportedCheckpointDialog(QDialog):
         return True, "Already installed"
 
     def _populate(self, files):
-        if not self.isVisible():
-            return
         self.refresh_btn.setEnabled(True)
-        SUPPORTED_CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
         available = 0
         for info in files:
             installed, status = self._installed_state(info)
@@ -1249,11 +1091,10 @@ class SupportedCheckpointDialog(QDialog):
         self.download_btn.setEnabled(available > 0)
 
     def _show_error(self, message):
-        if not self.isVisible():
-            return
         self.refresh_btn.setEnabled(True)
-        self.state.setText("Could not read the supported checkpoint list.")
-        QMessageBox.warning(self, "Checkpoint list", f"Could not read the Hugging Face repository:\n\n{message}")
+        self.state.setText(f"Could not read the supported checkpoint list: {message}")
+        if self.isVisible():
+            QMessageBox.warning(self, "Checkpoint list", f"Could not read the Hugging Face repository:\n\n{message}")
 
     def _download_selected(self):
         selected = []
@@ -1273,7 +1114,7 @@ class SupportedCheckpointDialog(QDialog):
 class BatchBuilderDialog(QDialog):
     def __init__(self, parent, save_folder, queue_callback):
         super().__init__(parent)
-        self.setWindowTitle('Create Ref2VA batch')
+        self.setWindowTitle('Create MiniMax H3 batch')
         self.resize(1050, 760)
         self.save_folder = Path(save_folder)
         self.queue_callback = queue_callback
@@ -1299,11 +1140,19 @@ class BatchBuilderDialog(QDialog):
         content = QWidget(); form = QFormLayout(content)
         self.name = QLineEdit(); self.name.setPlaceholderText('Optional filename')
         form.addRow('Clip name', self.name)
+        self.mode = QComboBox()
+        self.mode.addItem('Use current', None)
+        for label, value in (('Text to video (T2VA)', 't2va'), ('Image / Continue Video (FL2VA)', 'fl2va'), ('Reference to video (Ref2VA)', 'ref2va')):
+            self.mode.addItem(label, value)
+        form.addRow('Mode', self.mode)
+        self.inherit_references = QCheckBox('Reuse current media inputs for this clip')
+        self.inherit_references.setToolTip('Otherwise unspecified references, RefMods and continuation inputs are cleared for this clip.')
+        form.addRow('', self.inherit_references)
         self.prompt = QPlainTextEdit(); self.prompt.setPlaceholderText('Enter the full generation prompt')
         self.prompt.setMinimumHeight(175)
         form.addRow('Prompt', self.prompt)
         self.resolution = QComboBox()
-        self.resolution.addItems(['Use current', '384p', '448p', '576p', '704p', '768p', '896p', '1080p'])
+        self.resolution.addItems(['Use current', *RESOLUTION_PRESETS, *WIDESCREEN_21_9_PRESETS])
         form.addRow('Resolution', self.resolution)
         self.frames = QSpinBox(); self.frames.setRange(0, 2385)
         self.frames.setSpecialValueText('Use current'); self.frames.setSingleStep(17)
@@ -1321,12 +1170,24 @@ class BatchBuilderDialog(QDialog):
         self.sampler = QLineEdit(); self.sampler.setPlaceholderText('Use current')
         self.scheduler = QLineEdit(); self.scheduler.setPlaceholderText('Use current')
         form.addRow('Sampler',self.sampler); form.addRow('Scheduler',self.scheduler)
+        self.single_paths = {}
+        for key, label, filt in (
+                ('first', 'First frame (FL2VA)', 'Images (*.png *.jpg *.jpeg *.webp *.bmp)'),
+                ('last', 'Last frame (FL2VA)', 'Images (*.png *.jpg *.jpeg *.webp *.bmp)'),
+                ('continue_video', 'Continue video (FL2VA)', 'Videos (*.mp4 *.mov *.mkv *.webm *.avi)')):
+            row = QWidget(); layout = QHBoxLayout(row); layout.setContentsMargins(0,0,0,0)
+            edit = QLineEdit(); edit.setPlaceholderText('Optional path')
+            browse = QPushButton('Browse…')
+            browse.clicked.connect(lambda _checked=False, e=edit, f=filt: self.browse_single(e, f))
+            layout.addWidget(edit, 1); layout.addWidget(browse)
+            form.addRow(label, row); self.single_paths[key] = edit
         self.paths = {}
         for key, label, filter_str in (
             ('ref_images','Reference images (ordered)','Images (*.png *.jpg *.jpeg *.webp *.bmp)'),
             ('ref_videos','Reference videos (ordered)','Videos (*.mp4 *.mov *.mkv *.webm *.avi)'),
             ('ref_audios','Reference audio (ordered)','Audio (*.wav *.mp3 *.flac *.ogg *.m4a)'),
-            ('refmods','RefMods (ordered)','RefMods (*.safetensors *.pt *.pth)')):
+            ('refmods','RefMods (ordered)','RefMods (*.safetensors *.pt *.pth)'),
+            ('refpacks','RefPacks (ordered)','Native RefPacks (*.safetensors *.json)')):
             row = QWidget(); layout = QVBoxLayout(row); layout.setContentsMargins(0,0,0,0)
             edit = QPlainTextEdit(); edit.setPlaceholderText('None — one path per line')
             edit.setMaximumHeight(67)
@@ -1339,7 +1200,12 @@ class BatchBuilderDialog(QDialog):
         self.extra = QPlainTextEdit(); self.extra.setMaximumHeight(80)
         self.extra.setPlaceholderText('Optional additional JSON settings: {"loras": [], "audio_subjects": [0]}')
         form.addRow('Advanced overrides (JSON)',self.extra)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         scroll.setWidget(content); split.addWidget(scroll); split.setStretchFactor(1,3)
+        self.wheel_filter = NoWheelFilter(self)
+        for widget in content.findChildren(QWidget):
+            if isinstance(widget, (QComboBox, QSpinBox, QDoubleSpinBox)):
+                widget.installEventFilter(self.wheel_filter)
         root.addWidget(split)
         footer = QHBoxLayout()
         save = QPushButton('Save JSON...'); save.clicked.connect(self.save_json)
@@ -1357,8 +1223,17 @@ class BatchBuilderDialog(QDialog):
             previous=edit.toPlainText().strip()
             edit.setPlainText((previous+'\n' if previous else '')+'\n'.join(files))
 
+    def browse_single(self, edit, filt):
+        selected, _ = QFileDialog.getOpenFileName(self, 'Select media', str(ROOT), filt)
+        if selected:
+            edit.setText(selected)
+
     def _collect(self):
-        spec = {'prompt':self.prompt.toPlainText().strip(), 'mode':'ref2va'}
+        spec = {'prompt':self.prompt.toPlainText().strip()}
+        if self.mode.currentData() is not None: spec['mode'] = self.mode.currentData()
+        if self.inherit_references.isChecked(): spec['inherit_references'] = True
+        for key, edit in self.single_paths.items():
+            if edit.text().strip(): spec[key] = edit.text().strip().strip('"')
         if self.name.text().strip(): spec['name']=self.name.text().strip()
         if self.resolution.currentIndex(): spec['resolution']=self.resolution.currentText()
         if self.frames.value(): spec['frames']=self.frames.value()
@@ -1390,6 +1265,9 @@ class BatchBuilderDialog(QDialog):
         try:
             spec=self.jobs[index]
             self.name.setText(spec.get('name',''))
+            self.mode.setCurrentIndex(max(0, self.mode.findData(spec.get('mode'))))
+            self.inherit_references.setChecked(bool(spec.get('inherit_references', False)))
+            for key, edit in self.single_paths.items(): edit.setText(spec.get(key, ''))
             self.prompt.setPlainText(spec.get('prompt',''))
             res=spec.get('resolution','Use current'); i=self.resolution.findText(str(res))
             self.resolution.setCurrentIndex(max(0,i))
@@ -1404,7 +1282,7 @@ class BatchBuilderDialog(QDialog):
             self.qwen_refmod.setChecked(bool(spec.get('refmod_qwen_vision',False)))
             core={'prompt','mode','name','resolution','frames','steps','seed','cfg','shift','audio_shift',
                   'sampler','scheduler','ref_images','ref_videos','ref_audios','refmods',
-                  'lock_source_audio','refmod_qwen_vision'}
+                  'lock_source_audio','refmod_qwen_vision','refpacks','first','last','continue_video','inherit_references'}
             extra={k:v for k,v in spec.items() if k not in core}
             self.extra.setPlainText(json.dumps(extra,indent=2) if extra else '')
             self.current=index; self.job_list.setCurrentRow(index)
@@ -1427,7 +1305,10 @@ class BatchBuilderDialog(QDialog):
     def add_job(self):
         try: self._store()
         except Exception as e: QMessageBox.warning(self,'Invalid setting',str(e)); return
-        self.jobs.append({'name':f'clip_{len(self.jobs)+1:03d}','prompt':''})
+        used = {job.get('name') for job in self.jobs}
+        n = len(self.jobs)+1
+        while f'clip_{n:03d}' in used: n += 1
+        self.jobs.append({'name':f'clip_{n:03d}','prompt':''})
         self._load(len(self.jobs)-1); self._refresh_list(); self.prompt.setFocus()
 
     def remove_job(self):
@@ -1447,10 +1328,22 @@ class BatchBuilderDialog(QDialog):
         self._store()
         result=[]
         for index,spec in enumerate(self.jobs,1):
-            entry=dict(spec)
-            _batch_normalize_spec(entry,index)
-            if str(entry.get('mode','ref2va')).lower()!='ref2va':
-                raise ValueError(f'Job {index}: Create Batch only supports Ref2VA.')
+            from runtime.minimax_batch_import import normalize_spec
+            entry=copy.deepcopy(spec)
+            normalize_spec(entry,index)
+            # Editor paths are relative to the app root. Export absolute paths
+            # so reopening a saved file under presets/setsave doesn't shift them.
+            def absolute(value):
+                if not value: return value
+                p = Path(value).expanduser()
+                return str(p if p.is_absolute() else (ROOT / p).resolve())
+            for key in ('ref_images','ref_videos','ref_audios','refmods','refpacks'):
+                if key in entry: entry[key] = [absolute(p) for p in entry[key]]
+            for key in ('first','last','continue_video','output_folder','fl2va_model','ref2va_model','hybrid_model','text_encoder_model','video_vae_model','audio_vae_model'):
+                if key in entry: entry[key] = absolute(entry[key])
+            if isinstance(entry.get('loras'), list):
+                for lora in entry['loras']:
+                    if isinstance(lora, dict) and 'path' in lora: lora['path'] = absolute(lora['path'])
             result.append(entry)
         return result
 
@@ -1458,7 +1351,7 @@ class BatchBuilderDialog(QDialog):
         try: jobs=self._validated()
         except Exception as e: QMessageBox.warning(self,'Batch validation',str(e)); return
         self.save_folder.mkdir(parents=True,exist_ok=True)
-        filename,ok=QInputDialog.getText(self,'Save batch JSON','File name (presets/setsave):', text='ref2va_batch.json')
+        filename,ok=QInputDialog.getText(self,'Save batch JSON','File name (presets/setsave):', text='minimax_batch.json')
         if not ok or not filename.strip(): return
         filename=Path(filename.strip()).name
         if not filename.lower().endswith('.json'): filename += '.json'
@@ -1476,20 +1369,36 @@ class BatchBuilderDialog(QDialog):
         except Exception as e: QMessageBox.warning(self,'Batch validation',str(e)); return
         # The callback applies the current GUI settings to all jobs and performs
         # the normal native generator validation and queue submission.
-        if self.queue_callback(jobs): self.accept()
+        added = self.queue_callback(jobs)
+        if added == len(jobs):
+            self.accept()
+        elif added:
+            self.jobs = self.jobs[added:]
+            self.current = 0
+            self._load(0)
+            self._refresh_list()
 
 
 class MainWindow(QMainWindow):
     update_check_finished = Signal(object)
     update_check_failed = Signal(object)
+    bootstrap_repo_finished = Signal(object)
     aria2_bootstrap_finished = Signal(bool, str)
+    bootstrap_failed = Signal(str)
 
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("minimax H3 Standalone")
-        # 1180x900 is only the fallback geometry used after the user explicitly
-        # restores the window.  Normal application startup is maximized.
-        self.resize(1180, 900)
+    def __init__(self, parent=None, embedded: bool = False):
+        super().__init__(parent)
+        self._embedded = bool(embedded)
+        self._fullscreen_shell = None
+        self._fullscreen_host = None
+        self._fullscreen_placeholder = None
+        if self._embedded:
+            self.setWindowFlags(Qt.WindowType.Widget)
+        else:
+            self.setWindowTitle("MiniMax H3 INT4 Standalone")
+            # 1180x900 is only the fallback geometry used after the user explicitly
+            # restores the window. Normal application startup is maximized.
+            self.resize(1180, 900)
         self._user_window_size_override = False
         self._window_state_guard_pending = False
         self._layout_refresh_pending = False
@@ -1508,44 +1417,26 @@ class MainWindow(QMainWindow):
         self.builder_template_default_applied = False
         self.prompt_webview = None
         self.queue_jobs = []
-        self._next_job_number_value = 1  # stable internal queue ticket for existing integrations
-        self._next_render_number_value = 1
+        self._next_job_number_value = 1
         self.current_job_id = None
         self._termination_action = None
         self._proc_buffer = ""
         self.preview_path = ""
-        self._preview_trim_start_ms = 0
-        self._preview_trim_end_ms = None
         self._spinner_index = 0
         self._closing = False
-        self._queue_last_saved = float('-inf')
-        self._queue_save_timer = QTimer(self)
-        self._queue_save_timer.setSingleShot(True)
-        self._queue_save_timer.timeout.connect(self._checkpoint_queue_progress)
-        self._log_pending = ''
-        self._image_log_pending = ''
-        self._log_flush_timer = QTimer(self)
-        self._log_flush_timer.setSingleShot(True)
-        self._log_flush_timer.setInterval(100)
-        self._log_flush_timer.timeout.connect(self._flush_gui_log)
-        self._builder_network = QNetworkAccessManager(self)
-        self._builder_replies = set()
-        self._builder_status_reply = None
-        self._builder_template_reply = None
-        self._builder_starting = False
-        self._builder_running_state = None
-        self._builder_open_when_ready = False
-        self._builder_shutdown_pending = False
         self._ffmpeg_setup_proc = None
         self._ffmpeg_setup_popup = None
         self._ffmpeg_setup_output = ""
-        self._timeline_assembly_proc = None
-        self._timeline_assembly_output = ""
-        self._timeline_assembly_concat = None
         self._ffmpeg_setup_status = ""
         self._ffmpeg_setup_failed = False
         self._update_check_running = False
         self._update_payload = None
+        self._bootstrap_running = False
+        self._bootstrap_proc = None
+        self._bootstrap_stage = ""
+        self.update_check_finished.connect(self._handle_update_check_finished)
+        self.update_check_failed.connect(self._handle_update_check_failed)
+        self.bootstrap_repo_finished.connect(self._bootstrap_repo_ready)
         self._checkpoint_dialog = None
         self._aria2_bootstrap_running = False
         self._aria2_pending_checkpoint_request = None
@@ -1560,31 +1451,32 @@ class MainWindow(QMainWindow):
         self._checkpoint_progress_timer.setInterval(500)
         self._checkpoint_progress_timer.timeout.connect(self._refresh_checkpoint_download_progress)
         self.aria2_bootstrap_finished.connect(self._handle_aria2_bootstrap_finished)
-        self.update_check_finished.connect(self._handle_update_check_finished)
-        self.update_check_failed.connect(self._handle_update_check_failed)
+        self.bootstrap_failed.connect(self._bootstrap_install_failed)
         self.wheel_filter = NoWheelFilter(self)
-        self.telegram_remote = None
-        self._telegram_config = {}
         self._build()
         self._apply_style()
-        self._apply_first_run_defaults()
         self.load_last()
-        # Also honor the default on a first run with no saved settings. Sampling
-        # stays parked until all preferences have been restored.
-        self.system_hud.setVisible(self.system_hud_toggle.isChecked())
-        self.system_hud.set_monitoring_enabled(self.system_hud_toggle.isChecked())
+        self._connect_acceleration_persistence()
+        self._load_lora_state()
+        self._connect_lora_persistence()
+        self._set_framevision_queue_mode(self._framevision_queue_mode())
         self._load_queue_state()
-        self._init_telegram_remote()
         self._sync_resolution()
         self._sync_mode()
-        try:
-            self._init_codex_bridge()
-        except Exception as exc:
-            self.append_log(f"[Codex] Bridge startup failed: {exc}\n")
-        QTimer.singleShot(300, lambda: self.validate_install(interactive=False))
-        QTimer.singleShot(100, self._ensure_ffmpeg_async)
-        QTimer.singleShot(700, self._recover_interrupted_job)
+        QTimer.singleShot(300, self.validate_install)
+        QTimer.singleShot(350, self._refresh_bootstrap_button)
+        if not self._framevision_queue_mode():
+            QTimer.singleShot(700, self._recover_interrupted_job)
+        QTimer.singleShot(1000, self._ensure_ffmpeg_async)
         QTimer.singleShot(10000, self._startup_update_check)
+
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'Create Video with MiniMax H3', 'video')
+        
 
     def _scroll_page(self, content: QWidget) -> QScrollArea:
         # These pages are vertical-scroll-only.  Do NOT apply SetMinimumSize to
@@ -1643,21 +1535,26 @@ class MainWindow(QMainWindow):
         except RuntimeError:
             # A late queued refresh can race with application shutdown.
             pass
-        # WebEngine/native layout updates can occur after the tab change and
-        # splitter update.  Re-assert the Prompt Builder exception after each
-        # queued layout refresh so it cannot regress a moment later.
-        if hasattr(self, "tabs") and hasattr(self, "global_preview_host"):
-            self._enforce_full_width_workspace()
 
     def _build(self):
         root = QWidget(); outer = QVBoxLayout(root); outer.setContentsMargins(10, 10, 10, 10); outer.setSpacing(8)
-        hdr = QHBoxLayout(); title = QLabel("GrizzlyMax (Minimax H3 standalone)"); title.setObjectName("title")
+        hdr = QHBoxLayout(); title = QLabel("MiniMax H3 INT4"); title.setObjectName("title")
         self.status = QLabel("Checking install…"); self.status.setObjectName("status")
-        hdr.addWidget(title); hdr.addStretch(); hdr.addWidget(self.status); outer.addLayout(hdr)
+        hdr.addWidget(title); hdr.addStretch(); hdr.addWidget(self.status)
+        if self._embedded:
+            self.fullscreen_button = QPushButton("⛶ Fullscreen")
+            self.fullscreen_button.clicked.connect(self._toggle_minimax_fullscreen)
+            hdr.addWidget(self.fullscreen_button)
+        outer.addLayout(hdr)
 
-        # Always-visible system HUD. It sits outside the tabs so changing tabs never hides it.
-        self.system_hud = SystemHud(self)
-        outer.addWidget(self.system_hud, 0)
+        # FrameVision already has its own system monitor. Avoid starting MiniMax HUD
+        # polling/NVML when embedded; retain a harmless target for Settings code.
+        if self._embedded:
+            self.system_hud = QLabel("")
+            self.system_hud.setVisible(False)
+        else:
+            self.system_hud = SystemHud(self)
+            outer.addWidget(self.system_hud, 0)
 
         # Persistent checkpoint download strip. The browser popup may be closed,
         # but aria2c remains owned by MainWindow and progress stays visible here.
@@ -1667,6 +1564,9 @@ class MainWindow(QMainWindow):
         dlrow.setContentsMargins(8, 4, 8, 4)
         dlrow.setSpacing(8)
         self.checkpoint_download_label = QLabel("Checkpoint download")
+        self.checkpoint_download_label.setWordWrap(True)
+        self.checkpoint_download_label.setMinimumWidth(0)
+        self.checkpoint_download_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.checkpoint_download_progress = QProgressBar()
         self.checkpoint_download_progress.setRange(0, 1000)
         self.checkpoint_download_progress.setValue(0)
@@ -1676,146 +1576,90 @@ class MainWindow(QMainWindow):
         self.checkpoint_download_strip.hide()
         outer.addWidget(self.checkpoint_download_strip, 0)
 
-        # One shared preview/player pane for the whole application.  The actual
-        # preview widget is created by the Queue builder below, then adopted into
-        # this outer splitter after all tabs exist.  Prompt Builder is the sole
-        # exception: it keeps its full-width embedded web workspace.
-        self.global_preview_splitter = QSplitter(Qt.Orientation.Horizontal, root)
-        self.global_preview_splitter.setChildrenCollapsible(False)
-        self.global_preview_splitter.setHandleWidth(6)
-        self.global_preview_host = QWidget(self.global_preview_splitter)
-        self.global_preview_host.setObjectName("GlobalPreviewHost")
-        self.global_preview_host.setMinimumWidth(360)
-        self.global_preview_layout = QVBoxLayout(self.global_preview_host)
-        self.global_preview_layout.setContentsMargins(0, 0, 0, 0)
-        self.global_preview_layout.setSpacing(0)
-        self.global_preview_host.hide()
-
         self.tabs = QTabWidget()
-        # Main tabs are user-reorderable. Stable string keys are stored on the
-        # QTabBar so the saved order remains valid even when new tabs are added.
-        self.tabs.setMovable(True)
-        # When the global preview pane is widened the right-hand workspace can
-        # become narrower than the complete tab strip.  Keep all tabs at their
-        # normal readable width and let Qt expose its native left/right tab
-        # navigation buttons only while there is an overflow.
-        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setUsesScrollButtons(False)  # tab strip itself never scrolls
         self.tabs.setDocumentMode(True)
-        # The navigation bar lives ABOVE the preview/content splitter.  Keeping
-        # it outside the splitter prevents tab movement/overflow when the shared
-        # preview is hidden by Prompt Builder or BeatSyncFX.
-        self.workspace_tab_bar = QTabBar(root)
-        self.workspace_tab_bar.setMovable(True)
-        self.workspace_tab_bar.setUsesScrollButtons(True)
-        self.workspace_tab_bar.setExpanding(True)
-        self.workspace_tab_bar.setDocumentMode(True)
-        outer.addWidget(self.workspace_tab_bar, 0)
-        # QTabWidget still owns page stacking and saved tab order. Its internal
-        # bar stays present for Qt bookkeeping but occupies no visible space.
-        self.tabs.tabBar().setFixedHeight(0)
-        # Do not let the largest tab's sizeHint impose an artificial minimum on
-        # the right side of the global splitter.  Several tabs contain wide
-        # controls, but they are already scrollable; the preview must still be
-        # able to grow to about half of the application window.
-        self.tabs.setMinimumWidth(0)
-        self.tabs.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
-        self.global_preview_host.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.global_preview_splitter.addWidget(self.global_preview_host)
-        self.global_preview_splitter.addWidget(self.tabs)
-        self.global_preview_splitter.setStretchFactor(0, 1)
-        self.global_preview_splitter.setStretchFactor(1, 1)
-        self.global_preview_splitter.setSizes([0, 1200])
-        self.global_preview_splitter.splitterMoved.connect(self._remember_global_preview_width)
-        # The embedded editors can report a tall minimumSizeHint after their
-        # delayed startup/refresh.  If the splitter is placed directly in the
-        # main layout, Qt may satisfy that minimum by growing the *central
-        # widget* beyond the maximized client area, pushing the fixed Generate
-        # footer below the screen.  A bounded workspace scroll area absorbs
-        # those minimum-size changes; the footer stays outside and visible.
-        self.workspace_scroll = QScrollArea(root)
-        self.workspace_scroll.setObjectName("MainWorkspaceScroll")
-        self.workspace_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.workspace_scroll.setWidgetResizable(True)
-        self.workspace_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.workspace_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.workspace_scroll.setMinimumSize(0, 0)
-        self.workspace_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.global_preview_splitter.setMinimumSize(0, 0)
-        self.workspace_scroll.setWidget(self.global_preview_splitter)
-        outer.addWidget(self.workspace_scroll, 1)
-
+        outer.addWidget(self.tabs, 1)
         self._build_generation_tab()
-        self._build_images_tab()
         self._build_prompt_builder_tab()
         self._build_queue_tab()
-        self._build_music_clip_tab()
-        self._build_timeline_tab()
-        self._build_beatsync_tab()
+        # FrameVision has its own Music Clip Creator location. Keep the MiniMax
+        # Music Clip Creator available only in the standalone application.
+        if not self._embedded:
+            self._build_music_clip_tab()
+        else:
+            self.music_clip_tab_index = -1
         self._build_settings_tab()
-        self.dreamverse_widget = None
-        if EXPERIMENTAL_DREAMVERSE_SWITCH:
-            from helpers.dreamverse_gui import DreamverseWidget
-            self.dreamverse_widget = DreamverseWidget(self)
-            dreamverse_index = self.tabs.addTab(self.dreamverse_widget, "Dreamverse")
-            self.tabs.tabBar().setTabData(dreamverse_index, "dreamverse")
-        if getattr(self, "timeline_widget", None) is not None:
-            self.timeline_widget.initialize_from_current_settings()
-        self._adopt_global_preview_pane()
-        self._initialize_workspace_tab_bar()
 
         # Fixed bottom bar: remains visible on every tab and while tab contents scroll.
         bar = QWidget(); bar.setObjectName("bottomBar")
         controls = QHBoxLayout(bar); controls.setContentsMargins(8, 8, 8, 8)
         self.gen = QPushButton("Generate"); self.gen.setObjectName("primary"); self.gen.clicked.connect(self._main_generate_action)
         self.cancel = QPushButton("Cancel"); self.cancel.clicked.connect(self.cancel_job); self.cancel.setEnabled(False)
-        self.info_btn = QPushButton("Info"); self.info_btn.clicked.connect(self.open_feature_list)
-        val = QPushButton("Validate install"); val.clicked.connect(lambda: self.validate_install(interactive=True))
+        val = QPushButton("Validate install"); val.clicked.connect(self.validate_install)
+        self.install_minimax = QPushButton("Install / Repair MiniMax H3")
+        self.install_minimax.clicked.connect(self._start_minimax_bootstrap)
+        self.install_minimax_progress = QProgressBar()
+        self.install_minimax_progress.setRange(0, 0)
+        self.install_minimax_progress.setTextVisible(False)
+        self.install_minimax_progress.setFixedWidth(150)
+        self.install_minimax_progress.setVisible(False)
         self.openout = QPushButton("Open output folder"); self.openout.clicked.connect(self.open_output_folder)
-        controls.addWidget(self.gen); controls.addWidget(self.cancel); controls.addStretch(); controls.addWidget(self.info_btn); controls.addWidget(val); controls.addWidget(self.openout)
+        controls.addWidget(self.gen); controls.addWidget(self.cancel); controls.addStretch(); controls.addWidget(self.install_minimax_progress); controls.addWidget(self.install_minimax); controls.addWidget(val); controls.addWidget(self.openout)
         outer.addWidget(bar, 0)
         self.setCentralWidget(root)
         self._add_tooltips()
         self.tabs.currentChanged.connect(self._sync_main_generate_button)
-        self.tabs.currentChanged.connect(self._sync_global_preview_for_tab)
-        self.tabs.tabBar().tabMoved.connect(self._sync_cached_tab_indexes)
-        self.tabs.currentChanged.connect(self._sync_workspace_tab_selection)
         self._sync_main_generate_button(self.tabs.currentIndex())
-        self._sync_global_preview_for_tab(self.tabs.currentIndex())
 
         for cls in (QComboBox, QSpinBox, QDoubleSpinBox):
             for w in self.findChildren(cls):
                 w.installEventFilter(self.wheel_filter)
                 w.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
-    def _build_images_tab(self):
-        try:
-            from helpers.h3_image_gui import GUI
-            self.image_widget = GUI(self)
-            page = self.image_widget
-        except Exception as exc:
-            self.image_widget = None
-            page = QWidget(); lay = QVBoxLayout(page)
-            message = QLabel("Images unavailable: " + str(exc)); message.setWordWrap(True)
-            lay.addWidget(message); lay.addStretch(1)
-        self.image_page = page
-        index = self.tabs.addTab(page, "Images")
-        self.tabs.tabBar().setTabData(index, "images")
+    def _toggle_minimax_fullscreen(self):
+        if self._fullscreen_shell is not None:
+            self._leave_minimax_fullscreen(); return
+        if not self._embedded or self.centralWidget() is None:
+            return
+        host = self.window()
+        shell = _MiniMaxFullscreenShell(self, host)
+        # The embedded fullscreen shell inherits its host theme.
+        placeholder = QWidget(); layout = QVBoxLayout(placeholder)
+        layout.addWidget(QLabel("MiniMax H3 is open in fullscreen."))
+        back = QPushButton("Return MiniMax to FrameVision"); back.clicked.connect(self._leave_minimax_fullscreen); layout.addWidget(back); layout.addStretch()
+        self._fullscreen_shell, self._fullscreen_host, self._fullscreen_placeholder = shell, host, placeholder
+        host.installEventFilter(self)
+        content = self.takeCentralWidget()
+        self.setCentralWidget(placeholder)
+        shell.setCentralWidget(content)
+        self.fullscreen_button.setText("Exit fullscreen (Esc)")
+        screen = host.screen()
+        if screen is not None:
+            shell.setGeometry(screen.geometry()); shell.winId()
+            if shell.windowHandle() is not None: shell.windowHandle().setScreen(screen)
+        shell.showFullScreen(); content.show(); shell.raise_(); shell.activateWindow()
+        self._schedule_layout_refresh()
 
-    def _images_is_active(self):
-        return getattr(self, "image_page", None) is self.tabs.currentWidget()
+    def _leave_minimax_fullscreen(self):
+        shell = self._fullscreen_shell
+        if shell is None: return
+        self._fullscreen_shell = None
+        host = self._fullscreen_host; self._fullscreen_host = None
+        if host is not None: host.removeEventFilter(self)
+        content = shell.takeCentralWidget()
+        placeholder = self.takeCentralWidget()
+        if placeholder is not None: placeholder.deleteLater()
+        self._fullscreen_placeholder = None
+        if content is not None: self.setCentralWidget(content); content.show()
+        self.fullscreen_button.setText("⛶ Fullscreen")
+        shell.hide(); shell.deleteLater()
+        self._schedule_layout_refresh()
 
-    def _enqueue_image_job(self):
-        try:
-            from runtime.h3_image.queue_worker import make_job
-            job = make_job(self.image_widget.gather(), self.image_widget.selected_models())
-            job["job_number"] = self._take_next_job_number()
-        except Exception as exc:
-            QMessageBox.warning(self, "Images", str(exc)); return
-        self.queue_jobs.append(job)
-        self._save_queue_state(); self._refresh_queue_views()
-        self.status.setText("Image job added to queue")
-        self.append_log("Image queued: " + job["output"] + "\n")
-        self._start_next_pending()
+    def eventFilter(self, watched, event):
+        if watched is self._fullscreen_host and event.type() == QEvent.Type.Close:
+            self._leave_minimax_fullscreen()
+        return super().eventFilter(watched, event)
 
     def _build_generation_tab(self):
         body = QWidget(); v = QVBoxLayout(body); v.setContentsMargins(8, 8, 8, 8); v.setSpacing(10)
@@ -1823,55 +1667,64 @@ class MainWindow(QMainWindow):
         self.mode = QComboBox(); self.mode.addItems(["Text to video (T2VA)", "Image / Continue Video (FL2VA)", "Reference to video (Ref2VA)"]); self.mode.currentIndexChanged.connect(self._sync_mode)
         self.aspect = QComboBox(); self.aspect.addItems(["16:9", "9:16", "1:1", "21:9"]); self.aspect.currentTextChanged.connect(self._sync_resolution)
         self.res_class = QComboBox(); self.res_class.addItems(list(RESOLUTION_PRESETS)); self.res_class.setCurrentText(DEFAULT_RESOLUTION); self.res_class.currentTextChanged.connect(self._sync_resolution)
-        self.widescreen_quality = QComboBox(); self.widescreen_quality.addItems(list(WIDESCREEN_21_9_PRESETS)); self.widescreen_quality.setCurrentText("Medium — 1344 × 576"); self.widescreen_quality.currentTextChanged.connect(self._sync_resolution)
-        self.widescreen_quality.setVisible(False)
+        self.widescreen_quality = QComboBox(); self.widescreen_quality.addItems(list(WIDESCREEN_21_9_PRESETS)); self.widescreen_quality.setCurrentText("Medium — 1344 × 576")
+        self.widescreen_quality.currentTextChanged.connect(self._sync_resolution); self.widescreen_quality.hide()
         self.resolved = QLabel()
         self.frames = QComboBox()
         for x in FRAME_PRESETS:
             self.frames.addItem(f"{x} frames — {x / 24.0:.2f} s" + (" — experimental" if x < 90 else ""), x)
-        self._set_frame_count(124)
+        self._set_frame_count(362)
         self.experimental_long_duration = QCheckBox("Experimental long duration")
         self.experimental_long_duration.setChecked(False)
         self.experimental_long_duration.toggled.connect(self._sync_long_duration_mode)
         self.steps = QSpinBox(); self.steps.setRange(1, 100); self.steps.setValue(15)
         self.seed = QSpinBox(); self.seed.setRange(-1, 98_999_999); self.seed.setValue(-1); self.seed.setSpecialValueText("-1 (random)")
+        self.inference_engine = QComboBox()
+        self.inference_engine.addItems(["Comfy / Python", "Tela — Native CUDA"])
+        self.inference_engine.setToolTip("Tela runs the existing generation form through a native CUDA engine. Comfy/Python remains available for advanced workflows.")
+        self.tela_spark = QCheckBox("Spark (fast attention)"); self.tela_spark.setChecked(True); self.tela_spark.hide()
+        self.tela_spark.setToolTip("Native sparse attention; uncheck for dense attention. Default: On.")
+        self.tela_note = QLabel("Tela: automatic VRAM and native codec/reference sizing. Comfy-only settings do not apply.")
+        self.tela_note.setWordWrap(True); self.tela_note.hide()
+        import importlib.util as _tela_update_import
+        _update_spec = _tela_update_import.spec_from_file_location("fv_tela_update", ROOT / "runtime" / "fv_tela" / "update.py")
+        _update_module = _tela_update_import.module_from_spec(_update_spec)
+        _update_spec.loader.exec_module(_update_module)
+        self.tela_update_btn = _update_module.add_button(self, ROOT)
+        self.tela_update_btn.hide()
+        self.inference_engine.currentIndexChanged.connect(self._sync_tela_engine)
+        engine_row=QHBoxLayout(); engine_row.addWidget(self.inference_engine,1); engine_row.addWidget(self.tela_spark); engine_row.addWidget(self.tela_update_btn)
+        form.addRow("Inference engine", engine_row)
+        form.addRow(self.tela_note)
         form.addRow("Mode", self.mode)
-        rr = QHBoxLayout(); rr.addWidget(self.res_class); rr.addWidget(self.widescreen_quality)
-        self.gen_vsr_toggle = QCheckBox("Upscale result after generation")
-        self.gen_vsr_engine = QComboBox()
-        self.gen_vsr_engine.addItem("NVIDIA VSR", "nvidia_vsr")
-        self.gen_vsr_engine.addItem("RelayVSR", "relayvsr")
-        self.gen_vsr_toggle.setToolTip("Can add detail and unblur pixels, but cannot magically fix footage that looked bad to start with.")
-        self.gen_vsr_scale = QComboBox()
-        for scale in (1, 2, 3): self.gen_vsr_scale.addItem(f"x{scale}", scale)
-        self.gen_vsr_scale.setToolTip("NVIDIA VSR output multiplier. Optional unblur is controlled in Settings.")
-        self.gen_vsr_scale.setEnabled(False)
-        self.gen_vsr_toggle.toggled.connect(self.gen_vsr_scale.setEnabled)
-        self.gen_vsr_engine.currentIndexChanged.connect(self._generation_upscale_engine_changed)
-        # The preview describes the final saved video, not only the H3 source.
-        self.gen_vsr_toggle.toggled.connect(self._sync_resolution)
-        self.gen_vsr_scale.currentIndexChanged.connect(self._sync_resolution)
-        rr.addWidget(self.gen_vsr_toggle); rr.addWidget(self.gen_vsr_engine); rr.addWidget(self.gen_vsr_scale)
-        rr.addWidget(self.aspect); rr.addWidget(self.resolved); rr.addStretch(); form.addRow("Resolution", rr)
+        rr = QHBoxLayout(); rr.addWidget(self.res_class); rr.addWidget(self.widescreen_quality); rr.addWidget(self.aspect); rr.addWidget(self.resolved); rr.addStretch(); form.addRow("Resolution", rr)
+        self.taomate_enabled = QCheckBox("TaoMate-RefVSR")
+        self.taomate_scale = QComboBox()
+        for scale in (2, 3, 4): self.taomate_scale.addItem(f"{scale}x", scale)
+        self.taomate_result = QLabel()
+        tip = ("Two-stage workflow: generate the video, then restore fine details with two extra sampling steps. "
+               "With Ref2VA, TaoMate uses up to three original reference images to restore subject details. "
+               "Other modes use video-only upscaling. Requires Tela and TaoMate from Optional Installs.")
+        for widget in (self.taomate_enabled, self.taomate_scale, self.taomate_result): widget.setToolTip(tip)
+        self.taomate_row = QWidget(); tr = QHBoxLayout(self.taomate_row); tr.setContentsMargins(0,0,0,0)
+        tr.addWidget(self.taomate_enabled); tr.addWidget(self.taomate_scale); tr.addWidget(self.taomate_result); tr.addStretch()
+        form.addRow(self.taomate_row)
+        self.taomate_enabled.toggled.connect(self._taomate_toggle)
+        self.taomate_scale.currentIndexChanged.connect(self._sync_taomate)
+        self._sync_taomate()
         form.addRow("Frames", self.frames); form.addRow("", self.experimental_long_duration); form.addRow("Steps", self.steps); form.addRow("Seed", self.seed)
         v.addWidget(basic)
 
         pg = QGroupBox("Prompt"); pgl = QVBoxLayout(pg)
         self.prompt = QPlainTextEdit(); self.prompt.setPlaceholderText("Describe the full MiniMax H3 video, including sound/dialogue/music directions when wanted."); self.prompt.setMinimumHeight(150)
         batch_row = QHBoxLayout()
-        self.import_batch_button = QPushButton("Import TXT / JSON batch...")
-        self.import_batch_button.setToolTip("Import prompts and optional per-clip settings into the regular generation queue.")
+        self.import_batch_button = QPushButton("Import TXT / JSON batch…")
+        self.import_batch_button.setToolTip("Import numbered prompts or structured MiniMax jobs. Uses the current Generate tab settings unless overridden.")
         self.import_batch_button.clicked.connect(self._import_generation_batch)
-        batch_row.addWidget(self.import_batch_button)
-        self.create_batch_button = QPushButton("Create batch...")
-        self.create_batch_button.setToolTip("Build and save a Ref2VA batch or add it to the queue.")
+        self.create_batch_button = QPushButton("Create batch…")
         self.create_batch_button.clicked.connect(self._create_generation_batch)
-        batch_row.addWidget(self.create_batch_button)
-        insert_desc = QPushButton("Insert subject descriptions")
-        insert_desc.setToolTip("Load saved descriptions for selected reference images, RefMods and RefPacks. Update matching subject definitions or insert missing descriptions. If none are saved, leave the prompt unchanged.")
-        insert_desc.clicked.connect(self._insert_subject_descriptions)
-        batch_row.addWidget(insert_desc)
-        batch_row.addStretch()
+        insert_desc = QPushButton("Insert subject descriptions"); insert_desc.clicked.connect(self._insert_subject_descriptions)
+        batch_row.addWidget(self.import_batch_button); batch_row.addWidget(self.create_batch_button); batch_row.addWidget(insert_desc)
         pgl.addLayout(batch_row)
         pgl.addWidget(self.prompt); v.addWidget(pg)
 
@@ -1881,66 +1734,96 @@ class MainWindow(QMainWindow):
         self.continue_video = VideoPathRow("optional source video to continue")
         self.continue_context = QComboBox()
         for n in (22, 39, 56, 73, 90, 107): self.continue_context.addItem(f"{n} history frames ({n/24:.2f} s)", n)
-        self.continue_context.setCurrentIndex(4)
-        self.latent_continuation = QCheckBox("Use latent continuation (experimental/beta test)")
-        self.latent_continuation.setChecked(False)
-        self.latent_continuation.setToolTip(
-            "Use the previous MiniMax H3 internal video/audio latent as continuation memory instead of rebuilding the motion history from decoded video frames. "
-            "This avoids the video -> VAE re-encode round trip and can reduce cumulative quality/character drift in long chains. "
-            "The previous result must have a compatible saved H3 latent at the same resolution. If no compatible latent is found, the app automatically falls back to normal video-frame continuation."
-        )
-        self.latent_continuation.toggled.connect(self._sync_continue_video_options)
-        self.combine_frames_latent = QCheckBox("Combine frames memory & latent continuation")
-        self.combine_frames_latent.setChecked(False)
-        self.combine_frames_latent.setToolTip(
-            "When latent continuation is enabled, also VAE-encode the decoded source-video history frames and provide them together with the saved native H3 latent history and exact final-frame boundary. "
-            "This uses both frame memory and latent memory for stronger continuity. It costs some extra VAE work and memory."
-        )
-        self.combine_frames_latent.setVisible(False)
-        self.combine_frames_latent.toggled.connect(self._sync_continue_video_options)
-        self.continue_context.setToolTip(
-            "Continuation history window. The same native 17k+5-aligned duration is used for decoded-frame memory and saved latent memory. "
-            "When Combine frames memory & latent continuation is enabled, both memories use this same window."
-        )
+        self.continue_context.setCurrentIndex(1)
         self.glue_results = QCheckBox("Glue results")
         self.glue_results.setChecked(False)
         self.continue_last_result = QCheckBox("Continue last result")
         self.continue_last_result.setChecked(False)
         self.continue_last_result.toggled.connect(self._sync_continue_video_options)
-        # Manual Continue video is also a valid source for sound-memory continuation,
-        # so update the sound-memory control as soon as that path changes.
-        if getattr(self.continue_video, "edit", None) is not None:
-            self.continue_video.edit.textChanged.connect(self._sync_continue_video_options)
         self.continue_audio_memory_row = QWidget()
         caml = QHBoxLayout(self.continue_audio_memory_row); caml.setContentsMargins(0, 0, 0, 0)
         self.continue_audio_memory = QCheckBox("Use sound in memory for new clip")
         self.continue_audio_memory.setChecked(False)
         self.continue_audio_memory.setToolTip("Carries the final 1.00 s of source audio as H3 history. The 24-frame / 40-step window is end-aligned to the new clip on H3's native 40 Hz audio timeline.")
-        self.continue_audio_memory_warning = QLabel("1.00 s timeline-aligned")
+        self.continue_audio_memory_warning = QLabel("1.00 s timeline-aligned test")
         self.continue_audio_memory_warning.setStyleSheet("color: #d58a00;")
         self.continue_audio_memory_warning.setToolTip("Test patch: full audio history ends exactly at target time zero; no guessed boundary-latent deletion is used.")
         caml.addWidget(self.continue_audio_memory); caml.addWidget(self.continue_audio_memory_warning); caml.addStretch()
         fl.addRow("First frame", self.first); fl.addRow("Last frame", self.last)
         fl.addRow("Continue video", self.continue_video); fl.addRow("Motion context", self.continue_context)
-        fl.addRow("", self.latent_continuation)
-        fl.addRow("", self.combine_frames_latent)
         fl.addRow("", self.glue_results); fl.addRow("", self.continue_last_result); fl.addRow("", self.continue_audio_memory_row); v.addWidget(self.fl_group)
 
-        self.ref_group = QGroupBox("Reference inputs / saved RefMods"); rfl = QVBoxLayout(self.ref_group)
-        note = QLabel("Prompt tags follow the native order: <Picture 1..9>, <Audio n> paired before <Video n>, then standalone <Audio n>."); note.setWordWrap(True); rfl.addWidget(note); self.ref2va_raw_note = note
+        self.ref_group = QGroupBox("Ref2VA references"); rfl = QVBoxLayout(self.ref_group)
+        note = QLabel("Prompt tags follow the native order: <Picture 1..9>, <Audio n> paired before <Video n>, then standalone <Audio n>."); note.setWordWrap(True); rfl.addWidget(note)
+
         self.ref_size = QComboBox(); self.ref_size.addItems(["match", "max"])
-        rs = QFormLayout(); self.ref2va_size_label = QLabel("Reference image size"); rs.addRow(self.ref2va_size_label, self.ref_size); rfl.addLayout(rs)
+        self.ref_remove_backgrounds = QCheckBox("Remove backgrounds from reference images")
+        self.ref_remove_backgrounds.setChecked(True)
+        self.ref_remove_backgrounds.setToolTip(
+            "Default: on. Still reference images are pre-cleaned before Ref2VA generation. "
+            "MODNet is preferred, with BiRefNet fallback when MODNet is unavailable. Videos and standalone audio refs are not changed."
+        )
+        rs = QFormLayout(); rs.addRow("Reference image size", self.ref_size); rfl.addLayout(rs)
+        rfl.addWidget(self.ref_remove_backgrounds)
         self.ref_images = RefList("Reference images (max 9)", "Images (*.png *.jpg *.jpeg *.webp *.bmp)", 9, description_kind="images")
         self.ref_videos = RefList("Reference videos (max 3; soundtrack extracted when present)", "Video (*.mp4 *.mov *.mkv *.webm *.avi)", 3)
-        self.ref_audios = RefList("Standalone reference audio (max 3)", "Audio (*.wav *.mp3 *.flac *.m4a *.aac *.ogg)", 3)
-        self.lock_source_audio = QCheckBox("Use Audio 1 as exact source / output")
+        self.ref_audios = RefList("Voice / standalone reference audio (max 3)", "Audio (*.wav *.mp3 *.flac *.m4a *.aac *.ogg)", 3)
+        rfl.addWidget(self.ref_images); rfl.addWidget(self.ref_videos); rfl.addWidget(self.ref_audios)
+        self.lock_source_audio = QCheckBox("Use first standalone audio as exact source / output")
         self.lock_source_audio.setChecked(False)
         self.lock_source_audio.setToolTip(
-            "OFF: all standalone audio files are used as normal Ref2VA references so MiniMax can reinterpret or regenerate audio. "
-            "ON: Audio 1 is encoded into H3's target audio latent and locked during denoising, so the video follows the exact real timing while the untouched Audio 1 file is used in the final output. "
-            "Additional audio files, if any, stay normal references."
+            "OFF: normal Ref2VA behavior; audio is a reference and H3 generates new audio (use this for voice cloning/reference sound). "
+            "ON: standalone Audio slot 1 is encoded into H3's target audio latent and locked during denoising; the untouched source file is muxed into the final video. "
+            "Use this for exact music, speech, rhythm and lyric timing."
         )
-        rfl.addWidget(self.ref_images); rfl.addWidget(self.ref_videos); rfl.addWidget(self.ref_audios); rfl.addWidget(self.lock_source_audio);
+        rfl.addWidget(self.lock_source_audio)
+
+        # Standalone audio can be ordinary sound/music reference, or it can be tied
+        # to a specific H3 subject as a persistent voice-timbre reference.  Keep
+        # the mapping separate from the file list so existing saved ref_audios
+        # settings remain backward compatible.  The runtime resolves the *actual*
+        # <Audio n> index after any audio tracks embedded in reference videos.
+        voice_map_box = QGroupBox("Voice identity mapping")
+        voice_map_form = QFormLayout(voice_map_box)
+        self.ref_audio_subjects = []
+        for i in range(3):
+            combo = QComboBox()
+            combo.addItem("Generic audio / no character", 0)
+            for subject_n in range(1, 10):
+                combo.addItem(f"Subject {subject_n}", subject_n)
+            combo.setToolTip(
+                "Assign the standalone audio file in this slot to an H3 <Subject n>. "
+                "FrameVision will automatically add the correct '<Audio n> is the voice timbre reference' declaration. "
+                "Choose Generic audio for music, ambience, effects, or when you want to write the mapping yourself."
+            )
+            self.ref_audio_subjects.append(combo)
+            voice_map_form.addRow(f"Audio slot {i + 1}", combo)
+        voice_note = QLabel(
+            "Voice mapping uses the standalone-audio slot order above. The backend calculates the real <Audio n> tag at runtime, "
+            "including audio tracks carried by reference videos, so voice tags do not shift accidentally."
+        )
+        voice_note.setWordWrap(True)
+        voice_map_form.addRow(voice_note)
+        rfl.addWidget(voice_map_box)
+        self.refpack_group = QGroupBox("Native H3 RefPacks (experimental)")
+        rp = QVBoxLayout(self.refpack_group)
+        self.refpacks = RefList("Selected packs / bundles (max 25, ordered)", "Native RefPacks (*.safetensors *.json)", 25, ordered_slots=True, description_kind="refpacks")
+        rp.addWidget(self.refpacks)
+        buttons = QHBoxLayout()
+        self.refpack_create_button = QPushButton("Create RefPack…")
+        self.refpack_create_button.clicked.connect(self._create_refpack_dialog)
+        buttons.addWidget(self.refpack_create_button)
+        for label, callback in (("Load from library…", self._load_refpacks), ("Save bundle…", self._save_refpack_bundle), ("Inspect / preview prompt", self._preview_refpacks)):
+            b = QPushButton(label); b.clicked.connect(callback); buttons.addWidget(b)
+        rp.addLayout(buttons)
+        self.refpack_auto_outfit = QCheckBox("Auto outfit (one character + one outfit only)"); self.refpack_auto_outfit.setChecked(True)
+        self.refpack_raw = QCheckBox("Use raw structured prompt (skip compiler)")
+        rp.addWidget(self.refpack_auto_outfit); rp.addWidget(self.refpack_raw)
+        hint = QLabel("Use Subject 1, Outfit 1, Location 1, Motion 1, Item 1 or native Audio tags. Packs precede raw images/audio in native numbering. RefMods and raw video cannot be mixed with packs yet."); hint.setWordWrap(True); rp.addWidget(hint)
+        rfl.addWidget(self.refpack_group)
+
+        v.addWidget(self.ref_group)
+        self.refmod_group = QGroupBox("Saved RefMods (experimental)"); mod_layout = QVBoxLayout(self.refmod_group)
         # RefMod experimental opt-in: preserves original raw image/video/audio references.
         # Credits: Luisa (luisacaotica) original RefMod; Gary's integration/testing with ChatGPT.
         self.refmods = RefList("Saved H3 RefMods (experimental; max 8)", "H3 RefMods (*.safetensors)", 8, ordered_slots=True, description_kind="refmods")
@@ -1967,9 +1850,9 @@ class MainWindow(QMainWindow):
             "Ref2VA-compatible checkpoint, not the separate native T2VA worker. "
             "Ordinary Text to video is untouched when unchecked."
         )
-        rfl.addWidget(self.t2va_use_refmods)
-        rfl.addWidget(self.refmods); rfl.addWidget(self.refmod_create_button); rfl.addWidget(self.refmod_voice_button)
-        rfl.addWidget(self.refmod_qwen_vision)
+        mod_layout.addWidget(self.t2va_use_refmods)
+        mod_layout.addWidget(self.refmods); mod_layout.addWidget(self.refmod_create_button); mod_layout.addWidget(self.refmod_voice_button)
+        mod_layout.addWidget(self.refmod_qwen_vision)
         self.refmod_assignment_hint = QLabel(
             "Multi-character: move visual RefMods into character order (singer, guitarist, drummer). "
             "With Qwen visual conditioning ON, the worker binds them to <Subject 1>, <Subject 2>, "
@@ -1977,25 +1860,8 @@ class MainWindow(QMainWindow):
             "Use <Subject n> in your prompt. Voice RefMods have separate audio slots."
         )
         self.refmod_assignment_hint.setWordWrap(True)
-        rfl.addWidget(self.refmod_assignment_hint)
-        self.refpack_group = QGroupBox("Native H3 RefPacks (experimental)")
-        rp = QVBoxLayout(self.refpack_group)
-        self.refpacks = RefList("Selected packs / bundles (ordered)", "Native RefPacks (*.safetensors *.json)", 15, ordered_slots=True, description_kind="refpacks")
-        rp.addWidget(self.refpacks)
-        buttons = QHBoxLayout()
-        self.refpack_create_button = QPushButton("Create RefPack…")
-        self.refpack_create_button.clicked.connect(self._create_refpack_dialog)
-        buttons.addWidget(self.refpack_create_button)
-        for label, callback in (("Load from library…", self._load_refpacks), ("Save bundle…", self._save_refpack_bundle), ("Inspect / preview prompt", self._preview_refpacks)):
-            b = QPushButton(label); b.clicked.connect(callback); buttons.addWidget(b)
-        rp.addLayout(buttons)
-        self.refpack_auto_outfit = QCheckBox("Auto outfit (one character + one outfit only)"); self.refpack_auto_outfit.setChecked(True)
-        self.refpack_raw = QCheckBox("Use raw structured prompt (skip compiler)")
-        rp.addWidget(self.refpack_auto_outfit); rp.addWidget(self.refpack_raw)
-        hint = QLabel("Use Subject 1, Outfit 1, Location 1, Motion 1, Item 1 or native Audio tags. Packs precede raw images/audio in native numbering. RefMods and raw video cannot be mixed with packs yet."); hint.setWordWrap(True); rp.addWidget(hint)
-        rfl.addWidget(self.refpack_group)
-
-        v.addWidget(self.ref_group)
+        mod_layout.addWidget(self.refmod_assignment_hint)
+        v.addWidget(self.refmod_group)
 
         loras = QGroupBox("LoRA adapters (up to 3)"); lf = QFormLayout(loras)
         lnote = QLabel(f"Optional MiniMax H3 diffusion-model LoRAs. Browse starts in {DEFAULT_LORA_DIR}. Files from any other folder can also be selected. Strength 1.0 = normal; 0 disables that slot.")
@@ -2027,33 +1893,7 @@ class MainWindow(QMainWindow):
         ps.clicked.connect(self.save_named); pl.clicked.connect(self.load_named); safe.clicked.connect(self.safe_preset)
         prow.addWidget(self.preset_name, 1); prow.addWidget(ps); prow.addWidget(pl); prow.addWidget(safe); pf.addRow("Preset", prow); v.addWidget(preset)
         v.addStretch(1)
-
-        # The Generation tab can optionally share the queue's existing preview
-        # player.  Keep the controls in their normal scroll area on the right and
-        # reserve a splitter pane on the left for the preview when enabled.
-        page = QWidget()
-        page_layout = QHBoxLayout(page)
-        page_layout.setContentsMargins(8, 8, 8, 8)
-        page_layout.setSpacing(8)
-        self.generation_splitter = QSplitter(Qt.Orientation.Horizontal, page)
-        self.generation_splitter.setChildrenCollapsible(False)
-        self.generation_splitter.setHandleWidth(6)
-        self.generation_preview_host = QWidget(self.generation_splitter)
-        self.generation_preview_host.setObjectName("GenerationPreviewHost")
-        self.generation_preview_host.setMinimumWidth(360)
-        self.generation_preview_layout = QVBoxLayout(self.generation_preview_host)
-        self.generation_preview_layout.setContentsMargins(0, 0, 0, 0)
-        self.generation_preview_layout.setSpacing(0)
-        self.generation_preview_host.hide()
-        generation_scroll = self._scroll_page(body)
-        self.generation_splitter.addWidget(self.generation_preview_host)
-        self.generation_splitter.addWidget(generation_scroll)
-        self.generation_splitter.setStretchFactor(0, 5)
-        self.generation_splitter.setStretchFactor(1, 6)
-        self.generation_splitter.setSizes([520, 650])
-        page_layout.addWidget(self.generation_splitter, 1)
-        index = self.tabs.addTab(page, "Generation")
-        self.tabs.tabBar().setTabData(index, "generation")
+        self.tabs.addTab(self._scroll_page(body), "Generation")
 
     def _builder_root(self) -> Path:
         return ROOT / "h3_prompt_builder"
@@ -2096,84 +1936,45 @@ class MainWindow(QMainWindow):
             fallback.setAlignment(Qt.AlignmentFlag.AlignCenter)
             layout.addWidget(fallback, 1)
 
-        # Keep a direct reference to the Prompt Builder page.  Tab indexes can
-        # become stale if tabs/layouts are rebuilt or restored later, while the
-        # widget identity is stable for the lifetime of this window.
-        self.prompt_builder_page = page
-        self.prompt_builder_tab_index = self.tabs.addTab(page, "Prompt Builder")
-        self.tabs.tabBar().setTabData(self.prompt_builder_tab_index, "prompt_builder")
-
-        # The embedded page starts asynchronously and can perform a visible
-        # reload shortly after the user opens this tab.  Re-assert the Prompt
-        # Builder's full-width layout around those loads so the global preview
-        # can never pop back in during WebEngine startup/reload.
-        if self.prompt_webview is not None:
-            try:
-                self.prompt_webview.loadStarted.connect(self._enforce_prompt_builder_full_width)
-                self.prompt_webview.loadFinished.connect(lambda _ok=True: self._enforce_prompt_builder_full_width())
-                self.prompt_webview.loadFinished.connect(self._prompt_builder_loaded)
-            except Exception:
-                pass
-
+        self.tabs.addTab(page, "Prompt Builder")
         self.builder_timer = QTimer(self)
-        self.builder_timer.setInterval(3000)
+        self.builder_timer.setInterval(1500)
         self.builder_timer.timeout.connect(self._poll_prompt_builder_status)
         self.builder_timer.start()
-        self.tabs.currentChanged.connect(self._prompt_builder_tab_changed)
-        QTimer.singleShot(500, self._start_prompt_builder)
+        self._prompt_builder_tab_index = self.tabs.indexOf(page)
+        if self._embedded:
+            self.tabs.currentChanged.connect(self._on_embedded_tab_changed)
+        else:
+            QTimer.singleShot(500, self._start_prompt_builder)
 
-    def _prompt_builder_tab_changed(self, _index):
-        visible = self.tabs.currentWidget() is self.prompt_builder_page
-        self.builder_timer.setInterval(3000 if visible else 30000)
-        if visible:
-            self._poll_prompt_builder_status()
-
-    def _prompt_builder_loaded(self, ok):
-        # A reloaded document has lost its JS state even when the job is unchanged.
-        self._builder_running_state = None
-        if ok:
-            self._sync_prompt_builder_job_state()
-
-    def _open_ready_prompt_builder(self):
-        if self._builder_open_when_ready:
-            self._builder_open_when_ready = False
-            QDesktopServices.openUrl(QUrl(self.builder_url))
+    def _on_embedded_tab_changed(self, index: int):
+        if not self._embedded or index != getattr(self, "_prompt_builder_tab_index", -1):
+            return
+        if self.builder_port or (self.builder_process is not None and self.builder_process.poll() is None):
+            return
+        QTimer.singleShot(0, self._start_prompt_builder)
 
     def _port_is_free(self, port: int) -> bool:
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                sock.bind(("127.0.0.1", int(port)))
-                return True
+                sock.settimeout(0.25)
+                return sock.connect_ex(("127.0.0.1", int(port))) != 0
         except Exception:
             return False
 
-    def _builder_request(self, port, path, callback, body=None, timeout=700, allow_closing=False):
-        request = QNetworkRequest(QUrl(f'http://127.0.0.1:{int(port)}{path}'))
-        request.setTransferTimeout(timeout)
-        if body is None:
-            reply = self._builder_network.get(request)
-        else:
-            request.setHeader(QNetworkRequest.KnownHeaders.ContentTypeHeader, 'application/json')
-            reply = self._builder_network.post(request, body)
-        self._builder_replies.add(reply)
-        def finished():
-            self._builder_replies.discard(reply)
-            try:
-                ok = reply.error() == QNetworkReply.NetworkError.NoError
-                try:
-                    payload = json.loads(bytes(reply.readAll()).decode('utf-8') or '{}')
-                except (ValueError, UnicodeError):
-                    payload = {}
-                if not self._closing or allow_closing:
-                    callback(ok, payload)
-            finally:
-                reply.deleteLater()
-        reply.finished.connect(finished)
-        return reply
+    def _builder_status_on_port(self, port: int) -> bool:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/api/status", timeout=0.7) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+            return bool(payload.get("ok")) and payload.get("app") == "hailuo-h3-prompt-builder"
+        except Exception:
+            return False
 
-    @staticmethod
-    def _builder_ready(ok, payload):
-        return ok and isinstance(payload, dict) and bool(payload.get('ok')) and payload.get('app') == 'hailuo-h3-prompt-builder'
+    def _choose_prompt_builder_port(self, preferred: int = 8785) -> int:
+        for port in (preferred, 8786, 8787, 8788, 8789, 8790):
+            if self._builder_status_on_port(port) or self._port_is_free(port):
+                return int(port)
+        return int(preferred)
 
 
     def _set_prompt_builder_template_default(self):
@@ -2183,18 +1984,22 @@ class MainWindow(QMainWindow):
         it only changes the active backend to the built-in prompt engine so reopening
         the standalone app cannot start a local LLM unexpectedly.
         """
-        if self.builder_template_default_applied or not self.builder_port or self._builder_template_reply is not None:
+        if self.builder_template_default_applied or not self.builder_port:
             return
-        def applied(ok, _payload):
-            self._builder_template_reply = None
-            self.builder_template_default_applied = ok
-        self._builder_template_reply = self._builder_request(
-            self.builder_port, '/api/settings/llm', applied,
-            json.dumps({'backend': 'builtin'}).encode('utf-8'), timeout=2000)
+        base = f"http://127.0.0.1:{int(self.builder_port)}"
+        try:
+            body = json.dumps({"backend": "builtin"}).encode("utf-8")
+            req = urllib.request.Request(
+                base + "/api/settings/llm", data=body,
+                headers={"Content-Type": "application/json"}, method="POST"
+            )
+            urllib.request.urlopen(req, timeout=2.0).read()
+            self.builder_template_default_applied = True
+        except Exception:
+            # The poller will retry once the local Prompt Builder server is ready.
+            return
 
     def _start_prompt_builder(self):
-        if self._closing or self._builder_starting:
-            return
         self.builder_template_default_applied = False
         builder_root = self._builder_root()
         server_py = builder_root / "server.py"
@@ -2205,36 +2010,13 @@ class MainWindow(QMainWindow):
             self.builder_status.setText(f"Prompt Builder running — {self.builder_url}")
             return
 
-        self._builder_starting = True
-        self._find_prompt_builder_port(iter((8785, 8786, 8787, 8788, 8789, 8790)))
-
-    def _find_prompt_builder_port(self, ports):
-        port = next(ports, None)
-        if port is None:
-            self._builder_starting = False
-            self.builder_status.setText('Prompt Builder ports are occupied')
+        self.builder_port = self._choose_prompt_builder_port(8785)
+        self.builder_url = f"http://127.0.0.1:{self.builder_port}"
+        if self._builder_status_on_port(self.builder_port):
+            self.builder_status.setText(f"Prompt Builder ready — {self.builder_url}")
+            self._set_prompt_builder_template_default()
+            self._load_prompt_builder_view()
             return
-        def checked(ok, payload):
-            if self._builder_ready(ok, payload):
-                self._builder_starting = False
-                self.builder_port = port
-                self.builder_url = f'http://127.0.0.1:{port}'
-                self._set_prompt_builder_template_default()
-                self._load_prompt_builder_view()
-                self.builder_status.setText(f'Prompt Builder ready — {self.builder_url}')
-                self._open_ready_prompt_builder()
-            elif self._port_is_free(port):
-                self._builder_starting = False
-                self.builder_port = port
-                self.builder_url = f'http://127.0.0.1:{port}'
-                self._launch_prompt_builder()
-            else:
-                self._find_prompt_builder_port(ports)
-        self._builder_request(port, '/api/status', checked)
-
-    def _launch_prompt_builder(self):
-        builder_root = self._builder_root()
-        server_py = builder_root / 'server.py'
 
         try:
             python_exe = str(PYTHON if PYTHON.is_file() else Path(sys.executable))
@@ -2251,25 +2033,14 @@ class MainWindow(QMainWindow):
             self.builder_status.setText(f"Prompt Builder failed to start: {exc}")
 
     def _poll_prompt_builder_status(self):
-        visible = self.tabs.currentWidget() is self.prompt_builder_page
-        # Hidden tabs still notice a stopped server, at a much lower rate.
-        self.builder_timer.setInterval(3000 if visible else 30000)
-        if self._closing or not self.builder_port or self._builder_starting or self._builder_status_reply is not None:
+        if not self.builder_port:
             return
-        def checked(ok, payload):
-            self._builder_status_reply = None
-            if self._builder_ready(ok, payload):
-                self.builder_status.setText(f"Prompt Builder ready — {self.builder_url}")
-                self._set_prompt_builder_template_default()
-                self._load_prompt_builder_view()
-                self._open_ready_prompt_builder()
-            elif self.builder_process is not None and self.builder_process.poll() is not None:
-                self.builder_status.setText("Prompt Builder stopped")
-                if self._builder_open_when_ready:
-                    self._start_prompt_builder()
-            elif self._builder_open_when_ready:
-                self._start_prompt_builder()
-        self._builder_status_reply = self._builder_request(self.builder_port, '/api/status', checked)
+        if self._builder_status_on_port(self.builder_port):
+            self.builder_status.setText(f"Prompt Builder ready — {self.builder_url}")
+            self._set_prompt_builder_template_default()
+            self._load_prompt_builder_view()
+        elif self.builder_process is not None and self.builder_process.poll() is not None:
+            self.builder_status.setText("Prompt Builder stopped")
 
     def _load_prompt_builder_view(self):
         if self.prompt_webview is None or not self.builder_url or self.builder_loaded_url == self.builder_url:
@@ -2303,11 +2074,10 @@ class MainWindow(QMainWindow):
             pass
 
     def _open_prompt_builder_browser(self):
-        self._builder_open_when_ready = True
-        if not self.builder_url:
+        if not self.builder_url or not self._builder_status_on_port(self.builder_port):
             self._start_prompt_builder()
-        else:
-            self._poll_prompt_builder_status()
+        if self.builder_url:
+            QDesktopServices.openUrl(QUrl(self.builder_url))
 
     def _transfer_prompt_from_builder(self):
         if self.prompt_webview is None:
@@ -2381,7 +2151,7 @@ class MainWindow(QMainWindow):
             self.frames.setToolTip(
                 "Fixed MiniMax H3 frame count at 24 FPS. Values below 90 frames are experimental. Normal mode stops at 719 frames = 29.96 seconds. "
                 "Enable Experimental long duration for values above 30 seconds, up to 2385 frames = 99.38 seconds. "
-                "The maximum frame count that will actually run depends on the available system RAM and GPU VRAM. Default: 124 frames."
+                "The maximum frame count that will actually run depends on the available system RAM and GPU VRAM. Default: 362 frames."
             )
 
     def _apply_prompt_builder_payload(self, payload):
@@ -2396,7 +2166,7 @@ class MainWindow(QMainWindow):
         self.prompt.setPlainText(prompt)
 
         ratio = str(data.get("ratio", "")).strip()
-        if ratio in ("16:9", "9:16", "1:1"):
+        if ratio in ("16:9", "9:16", "1:1", "21:9"):
             self.aspect.setCurrentText(ratio)
 
         # Builder duration is expressed in seconds. This standalone intentionally
@@ -2417,11 +2187,15 @@ class MainWindow(QMainWindow):
     def _stop_prompt_builder(self):
         if self.builder_timer is not None:
             self.builder_timer.stop()
-        for reply in tuple(self._builder_replies):
-            reply.abort()
-        self._builder_status_reply = None
-        self._builder_template_reply = None
-        self._builder_starting = False
+        if self.builder_port and self._builder_status_on_port(self.builder_port):
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{int(self.builder_port)}/api/shutdown",
+                    data=b"{}", headers={"Content-Type": "application/json"}, method="POST"
+                )
+                urllib.request.urlopen(req, timeout=1.0).read()
+            except Exception:
+                pass
         if self.builder_process is not None:
             try:
                 self.builder_process.terminate()
@@ -2444,20 +2218,10 @@ class MainWindow(QMainWindow):
         splitter.setHandleWidth(6)
 
         # ---- LEFT: fixed preview/player -----------------------------------------
-        # The player itself is kept in a movable pane so Settings can relocate
-        # this exact widget to the Generation tab without creating a second media
-        # player or losing the currently loaded clip/playback state.
-        self.queue_preview_host = QWidget(splitter)
-        self.queue_preview_host.setObjectName("QueuePreviewHost")
-        self.queue_preview_host.setMinimumWidth(360)
-        self.queue_preview_layout = QVBoxLayout(self.queue_preview_host)
-        self.queue_preview_layout.setContentsMargins(0,0,0,0)
-        self.queue_preview_layout.setSpacing(0)
-
-        self.preview_pane = QWidget()
-        self.preview_pane.setObjectName("QueuePreviewPane")
-        self.preview_pane.setMinimumWidth(360)
-        left_layout = QVBoxLayout(self.preview_pane)
+        left = QWidget(splitter)
+        left.setObjectName("QueuePreviewPane")
+        left.setMinimumWidth(360)
+        left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0,0,0,0)
         left_layout.setSpacing(8)
 
@@ -2494,23 +2258,20 @@ class MainWindow(QMainWindow):
             self.preview_stop = QPushButton("Stop")
             self.preview_repeat = QCheckBox("Repeat")
             self.preview_reset = QPushButton("Reset zoom")
-            self.preview_fullscreen = QPushButton("Fullscreen")
             self.preview_play.clicked.connect(self._preview_toggle)
             self.preview_stop.clicked.connect(self.media_player.stop)
             self.preview_reset.clicked.connect(self.preview_view.reset_view)
-            self.preview_fullscreen.clicked.connect(self._open_preview_fullscreen)
             transport.addWidget(self.preview_play)
             transport.addWidget(self.preview_stop)
             transport.addWidget(self.preview_repeat)
             transport.addStretch(1)
             transport.addWidget(self.preview_reset)
-            transport.addWidget(self.preview_fullscreen)
             pv.addLayout(transport)
 
             seekrow = QHBoxLayout()
             self.preview_slider = QSlider(Qt.Orientation.Horizontal)
             self.preview_slider.setRange(0,0)
-            self.preview_slider.sliderMoved.connect(self._preview_seek_relative)
+            self.preview_slider.sliderMoved.connect(self.media_player.setPosition)
             self.preview_time = QLabel("00:00 / 00:00")
             self.preview_time.setMinimumWidth(105)
             seekrow.addWidget(self.preview_slider, 1)
@@ -2525,24 +2286,15 @@ class MainWindow(QMainWindow):
 
         left_layout.addWidget(prev, 1)
         left_layout.addStretch(0)
-        self.queue_preview_layout.addWidget(self.preview_pane, 1)
 
-        # ---- RIGHT: scrolling queue lists + fixed action footer ------------------
-        # Keep the action buttons outside the scroll area so queue maintenance is
-        # always reachable even when Finished contains a very long history.
-        right_host = QWidget(splitter)
-        right_host.setObjectName("QueueRightHost")
-        right_host.setMinimumWidth(520)
-        right_host_layout = QVBoxLayout(right_host)
-        right_host_layout.setContentsMargins(0,0,0,0)
-        right_host_layout.setSpacing(8)
-
-        right_scroll = QScrollArea(right_host)
+        # ---- RIGHT: queue lists, this side alone scrolls -------------------------
+        right_scroll = QScrollArea(splitter)
         right_scroll.setObjectName("QueueJobsScrollArea")
         right_scroll.setWidgetResizable(True)
         right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         right_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         right_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        right_scroll.setMinimumWidth(520)
 
         right_content = QWidget()
         right_content.setObjectName("QueueJobsScrollContent")
@@ -2557,8 +2309,8 @@ class MainWindow(QMainWindow):
         self.queue_summary.setToolTip("Live queue counts. Jobs are persisted in presets\\setsave\\minimax_h3_queue.json.")
         right_layout.addWidget(self.queue_summary)
 
-        self.running_tree = self._make_queue_tree(["Job", "Started", "Elapsed", "Progress", "Resolution", "Duration", "Seed", "Dependency", "Source resolved", "Output", "Model"])
-        self.pending_tree = self._make_queue_tree(["Job", "Queued", "Status", "Resolution", "Duration", "Seed", "Dependency", "Source resolved", "Output", "Model"])
+        self.running_tree = self._make_queue_tree(["Job", "Started", "Elapsed", "Progress", "Resolution", "Seed", "Dependency", "Source resolved", "Output", "Model"])
+        self.pending_tree = self._make_queue_tree(["Job", "Queued", "Status", "Resolution", "Seed", "Dependency", "Source resolved", "Output", "Model"])
         self.finished_tree = self._make_queue_tree(["Job", "Done at", "Status", "Took", "Resolution", "Duration", "Seed", "Dependency", "Source resolved", "Output", "Model"])
 
         # Enough room to inspect several jobs at once.  Each tree keeps its own
@@ -2567,17 +2319,15 @@ class MainWindow(QMainWindow):
         self.pending_tree.setMinimumHeight(190)
         self.finished_tree.setMinimumHeight(190)
 
-        # Keep the newest results where they are visible immediately when opening
-        # Queue: Finished first, then currently Running, then Pending work.
-        self.finished_group = QGroupBox("Finished / failed / Cancelled (0)")
-        fg = QVBoxLayout(self.finished_group); fg.addWidget(self.finished_tree)
-        right_layout.addWidget(self.finished_group)
         self.running_group = QGroupBox("Running jobs (0)")
         rg = QVBoxLayout(self.running_group); rg.addWidget(self.running_tree)
         right_layout.addWidget(self.running_group)
         self.pending_group = QGroupBox("Pending jobs (0)")
         pg = QVBoxLayout(self.pending_group); pg.addWidget(self.pending_tree)
         right_layout.addWidget(self.pending_group)
+        self.finished_group = QGroupBox("Finished / failed (0)")
+        fg = QVBoxLayout(self.finished_group); fg.addWidget(self.finished_tree)
+        right_layout.addWidget(self.finished_group)
 
         self.running_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.running_tree.customContextMenuRequested.connect(lambda pos:self._queue_context_menu(self.running_tree,pos,"running"))
@@ -2587,60 +2337,37 @@ class MainWindow(QMainWindow):
         self.finished_tree.customContextMenuRequested.connect(lambda pos:self._queue_context_menu(self.finished_tree,pos,"finished"))
         self.finished_tree.itemDoubleClicked.connect(lambda item,col:self._play_job_item(item))
 
-        right_layout.addStretch(1)
-        right_scroll.setWidget(right_content)
-        right_host_layout.addWidget(right_scroll, 1)
-
-        # Fixed queue action footer. Keep every queue action on one horizontal
-        # line so the controls stay compact and immediately visible.
-        footer = QWidget(right_host)
-        footer.setObjectName("QueueActionFooter")
-        footer_layout = QHBoxLayout(footer)
-        footer_layout.setContentsMargins(0,0,4,0)
-        footer_layout.setSpacing(6)
-        footer_layout.addStretch(1)
-
-        self.cancel_all_btn = QPushButton("Cancel all")
-        self.cancel_all_btn.setToolTip("Cancel the current run and remove all pending jobs from the queue.")
-        self.cancel_all_btn.clicked.connect(self._cancel_all_jobs)
-        footer_layout.addWidget(self.cancel_all_btn)
-
-        self.reset_counter_btn = QPushButton("Reset counter")
-        self.reset_counter_btn.setToolTip("Reset the render counter so the next new job that actually starts is Job #1.")
-        self.reset_counter_btn.clicked.connect(self._reset_queue_counter)
-        footer_layout.addWidget(self.reset_counter_btn)
-
+        clearrow = QHBoxLayout()
+        clearrow.addStretch(1)
         self.clear_cancelled_btn = QPushButton("Clear cancelled")
         self.clear_cancelled_btn.setToolTip("Remove cancelled jobs from this queue history only. Files on disk are not deleted.")
         self.clear_cancelled_btn.clicked.connect(self._clear_cancelled_jobs)
-        footer_layout.addWidget(self.clear_cancelled_btn)
-
+        clearrow.addWidget(self.clear_cancelled_btn)
         self.clear_failed_btn = QPushButton("Clear failed")
         self.clear_failed_btn.setToolTip("Remove failed jobs from this queue history only. Files on disk are not deleted.")
         self.clear_failed_btn.clicked.connect(self._clear_failed_jobs)
-        footer_layout.addWidget(self.clear_failed_btn)
-
+        clearrow.addWidget(self.clear_failed_btn)
         self.clear_finished_btn = QPushButton("Clear finished / failed jobs")
         self.clear_finished_btn.setToolTip("Remove finished and failed jobs from this queue history only. Output files on disk are not deleted.")
         self.clear_finished_btn.clicked.connect(self._clear_finished_jobs)
-        footer_layout.addWidget(self.clear_finished_btn)
-        right_host_layout.addWidget(footer, 0)
+        clearrow.addWidget(self.clear_finished_btn)
+        right_layout.addLayout(clearrow)
+        right_layout.addStretch(1)
 
-        splitter.addWidget(self.queue_preview_host)
-        splitter.addWidget(right_host)
+        right_scroll.setWidget(right_content)
+        splitter.addWidget(left)
+        splitter.addWidget(right_scroll)
         splitter.setStretchFactor(0, 5)
         splitter.setStretchFactor(1, 6)
         splitter.setSizes([520, 650])
         layout.addWidget(splitter, 1)
-        self.queue_splitter = splitter
-        self.queue_jobs_scroll = right_scroll
 
-        index = self.tabs.addTab(page,"Queue")
-        self.tabs.tabBar().setTabData(index, "queue")
+        self.tabs.addTab(page,"Queue")
         self.queue_timer = QTimer(self)
         self.queue_timer.setInterval(500)
         self.queue_timer.timeout.connect(self._queue_tick)
-        self.queue_timer.start()
+        if not self._framevision_queue_mode():
+            self.queue_timer.start()
         self._refresh_queue_views()
 
     def _make_queue_tree(self, headers):
@@ -2651,46 +2378,43 @@ class MainWindow(QMainWindow):
         t.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents); t.header().setStretchLastSection(True)
         # Do not rely on the native Windows palette here.  Some dark-theme combinations
         # produced a white viewport/header with near-white text, making real queue rows look empty.
-        t.setStyleSheet("""
-            QTreeWidget { background-color:#0b0f14; alternate-background-color:#101821; color:#e8eef6; border:1px solid #334556; }
-            QTreeWidget::item { color:#e8eef6; min-height:24px; padding:2px; }
-            QTreeWidget::item:selected { background:#176c89; color:#ffffff; }
-            QHeaderView::section { background:#18232e; color:#dce8f3; border:0; border-right:1px solid #334556; border-bottom:1px solid #334556; padding:5px; }
-        """)
+        if not self._embedded:
+            t.setStyleSheet("""
+                QTreeWidget { background-color:#0b0f14; alternate-background-color:#101821; color:#e8eef6; border:1px solid #334556; }
+                QTreeWidget::item { color:#e8eef6; min-height:24px; padding:2px; }
+                QTreeWidget::item:selected { background:#176c89; color:#ffffff; }
+                QHeaderView::section { background:#18232e; color:#dce8f3; border:0; border-right:1px solid #334556; border-bottom:1px solid #334556; padding:5px; }
+            """)
         return t
 
     def _job_by_id(self, jid):
         return next((j for j in self.queue_jobs if j.get("id")==jid),None)
 
     def _ensure_queue_job_numbers(self):
-        """Ensure persisted entries have a display number without defeating a manual counter reset."""
-        missing=[]
-        used=[]
-        for i, job in enumerate(self.queue_jobs):
+        """Give every persisted queue entry a stable human-readable Job #."""
+        used=set()
+        for job in self.queue_jobs:
             try:
                 n=int(job.get("job_number") or 0)
             except Exception:
                 n=0
-            if n > 0:
+            if n > 0 and n not in used:
                 job["job_number"]=n
-                used.append(n)
+                used.add(n)
             else:
                 job.pop("job_number", None)
-                missing.append((i, job))
 
-        # Migration for genuinely old queue files that had UUIDs only. Existing
-        # numbered rows are deliberately left untouched, including duplicates after
-        # a user-requested counter reset. Dependencies are keyed by UUID, not number.
-        if missing:
-            missing.sort(key=lambda pair:(float(pair[1].get("created_at") or 0), pair[0]))
-            next_number=max(used, default=0)+1
-            for _, job in missing:
-                job["job_number"]=next_number
-                used.append(next_number)
+        # Old queue files had UUIDs only. Assign their numbers chronologically,
+        # without changing the queue's actual list/order semantics.
+        missing=[(i,j) for i,j in enumerate(self.queue_jobs) if not j.get("job_number")]
+        missing.sort(key=lambda pair:(float(pair[1].get("created_at") or 0), pair[0]))
+        next_number=max(used, default=0)+1
+        for _, job in missing:
+            while next_number in used:
                 next_number += 1
-            self._next_job_number_value=max(int(getattr(self,"_next_job_number_value",1) or 1), next_number)
-        else:
-            self._next_job_number_value=max(1, int(getattr(self,"_next_job_number_value",1) or 1))
+            job["job_number"]=next_number
+            used.add(next_number)
+            next_number += 1
 
         # Cache the dependency's display number in the child too, so a historical
         # source can still be identified after its queue-history row is removed.
@@ -2701,10 +2425,8 @@ class MainWindow(QMainWindow):
                 dep=by_id.get(dep_id)
                 if dep and dep.get("job_number"):
                     job["continue_from_job_number"]=int(dep["job_number"])
-            if dep_id:
-                dep=by_id.get(dep_id)
-                if dep is not None and dep.get("render_number"):
-                    job["continue_from_render_number"] = int(dep["render_number"])
+
+        self._next_job_number_value=max(int(getattr(self,"_next_job_number_value",1) or 1), max(used, default=0)+1)
 
     def _take_next_job_number(self):
         self._ensure_queue_job_numbers()
@@ -2712,48 +2434,23 @@ class MainWindow(QMainWindow):
         self._next_job_number_value=number+1
         return number
 
-    def _record_render_start(self, job):
-        """Allocate a permanent display number only after the worker starts.
-
-        job_number remains a stable internal ticket for existing queue adapters;
-        UUIDs continue to identify jobs and their dependencies. A retry of the
-        same job retains its render_number, even after started_at is cleared.
-        """
-        if job.get("render_number"):
-            return
-        job["render_number"] = max(1, int(self._next_render_number_value))
-        self._next_render_number_value = job["render_number"] + 1
-
-    def _migrate_render_numbers(self, data):
-        """Preserve known historical labels; never guess at deleted history."""
-        if "next_render_number" in data:
-            self._next_render_number_value = max(1, int(data["next_render_number"] or 1))
-            return
-        # Legacy counters included queued jobs. Keep their saved baseline (also
-        # respects a previous manual reset) because deleted rows cannot be counted.
-        self._next_render_number_value = max(1, int(data.get("next_job_number") or self._next_job_number_value))
-        for job in self.queue_jobs:
-            if (job.get("started_at") or job.get("state") in ("running", "interrupted", "finished")
-                    or float(job.get("elapsed") or 0) > 0):
-                job["render_number"] = job["job_number"]
-        # Cache only known render numbers, not legacy pending ticket numbers.
-        self._ensure_queue_job_numbers()
-
     def _job_number_text(self, job):
-        if job.get("render_number"):
-            return f"Job #{int(job['render_number'])}"
-        if job.get("state") in ("pending", "running", "interrupted"):
-            return "Pending" if job.get("state") == "pending" else "Starting"
-        return "Not started"
+        try:
+            return f"Job #{int(job.get('job_number'))}"
+        except Exception:
+            return "Job #?"
 
     def _dependency_display(self, job):
         if not job.get("continue_last_result"):
             return "—"
         dep=self._job_by_id(job.get("continue_from_job_id"))
-        dep_number=job.get("continue_from_render_number")
-        if dep is not None:
-            dep_number=dep.get("render_number")
-        label=f"Job #{int(dep_number)}" if dep_number else "previous job"
+        dep_number=job.get("continue_from_job_number")
+        if dep_number is None and dep is not None:
+            dep_number=dep.get("job_number")
+        try:
+            label=f"Job #{int(dep_number)}"
+        except Exception:
+            label="previous job"
 
         if dep is None:
             return f"Missing: {label}"
@@ -2777,7 +2474,7 @@ class MainWindow(QMainWindow):
         dep_id=job.get("continue_from_job_id")
         if dep_id:
             dep=self._job_by_id(dep_id)
-            dep_number=dep.get("render_number") if dep is not None else job.get("continue_from_render_number")
+            dep_number=job.get("continue_from_job_number") or (dep.get("job_number") if dep else None)
             detail=f"Dependency: Job #{dep_number}" if dep_number else "Dependency: previous queue job"
             if dep:
                 detail += f"\nState: {dep.get('state','unknown')}\nExpected output: {dep.get('output','—')}"
@@ -2797,10 +2494,6 @@ class MainWindow(QMainWindow):
         return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
     def _short_model(self, job):
-        if job.get("job_type") == "timeline_assembly":
-            return "Timeline assembly"
-        if job.get("job_type") == "beatsyncfx":
-            return "BeatSyncFX render"
         return job.get("model_label") or ("Ref2VA INT4" if job.get("mode")==2 else "FL2VA INT4")
 
     def _probe_clip_duration(self, output_path, frames=None):
@@ -2842,18 +2535,6 @@ class MainWindow(QMainWindow):
             return f"{mins:02d}:{secs:04.1f}"
         return f"{secs:.1f}s"
 
-    def _planned_queue_duration(self, job):
-        """Requested clip length for jobs that have not finished rendering yet."""
-        try:
-            frames = int(job.get("frames") or 0)
-            if frames > 0:
-                return frames / 24.0
-        except (TypeError, ValueError, OverflowError):
-            pass
-        # Assemblies and jobs without frame counts have no trustworthy
-        # expected duration; never inspect an incomplete output file.
-        return None
-
     def _refresh_queue_views(self):
         if not hasattr(self,"running_tree"): return
         self._ensure_queue_job_numbers()
@@ -2863,47 +2544,42 @@ class MainWindow(QMainWindow):
             now=time.time(); spin=("◐","◓","◑","◒")[self._spinner_index%4]
             counts={"running":0,"pending":0,"finished":0}
             normal_brush=QBrush(QColor("#e8eef6")); failed_brush=QBrush(QColor("#ff8f8f")); done_brush=QBrush(QColor("#9be7b0"))
-            # Render terminal jobs newest-first while preserving the existing
-            # order semantics of Running/Pending jobs.  queue_jobs itself is not
-            # reordered because dependency and pending scheduling logic use it.
-            active_jobs = [j for j in self.queue_jobs if j.get("state") not in ("finished", "failed", "cancelled")]
-            terminal_jobs = [j for j in self.queue_jobs if j.get("state") in ("finished", "failed", "cancelled")]
-            terminal_jobs.sort(key=lambda j: float(j.get("finished_at") or j.get("created_at") or 0), reverse=True)
-            for j in active_jobs + terminal_jobs:
+            for j in self.queue_jobs:
                 state=j.get("state")
                 job_label=self._job_number_text(j)
                 dependency=self._dependency_display(j)
                 source=self._resolved_source_display(j)
                 seed=str(j.get("actual_seed") if j.get("actual_seed") is not None else j.get("seed","—"))
-                res=j.get("resolution","—"); duration=self._fmt_clip_duration(self._planned_queue_duration(j)); out=Path(j.get("output","")).name or "—"; model=self._short_model(j)
+                res=j.get("resolution","—"); out=Path(j.get("output","")).name or "—"; model=self._short_model(j)
                 item=None
                 if state=="running":
                     counts["running"]+=1
                     elapsed=now-float(j.get("started_at") or now)
-                    vals=[job_label,self._fmt_clock(j.get("started_at")),self._fmt_elapsed(elapsed),"",res,duration,seed,dependency,source,out,model]
+                    vals=[job_label,self._fmt_clock(j.get("started_at")),self._fmt_elapsed(elapsed),"",res,seed,dependency,source,out,model]
                     item=QTreeWidgetItem(vals); item.setData(0,Qt.ItemDataRole.UserRole,j["id"]); self.running_tree.addTopLevelItem(item)
                     pb=QProgressBar(); p=j.get("progress")
                     if p is None:
                         pb.setRange(0,0); pb.setFormat(f"{spin} {j.get('phase','Working…')}")
                     else:
                         pb.setRange(0,100); pb.setValue(int(p)); pb.setFormat(f"Sampling %p%")
-                    pb.setStyleSheet("QProgressBar{background:#111820;color:#e8eef6;border:1px solid #334556;text-align:center;} QProgressBar::chunk{background:#126680;}")
+                    if not self._embedded:
+                        pb.setStyleSheet("QProgressBar{background:#111820;color:#e8eef6;border:1px solid #334556;text-align:center;} QProgressBar::chunk{background:#126680;}")
                     self.running_tree.setItemWidget(item,3,pb)
-                    self._apply_queue_dependency_tooltips(item,j,7,8)
+                    self._apply_queue_dependency_tooltips(item,j,6,7)
                 elif state=="pending":
                     counts["pending"]+=1
                     pending_status = j.get("phase") or "Waiting"
-                    if j.get("job_type") != "h3_image" and self._ffmpeg_setup_proc and self._ffmpeg_setup_proc.state() != QProcess.ProcessState.NotRunning:
+                    if self._ffmpeg_setup_proc and self._ffmpeg_setup_proc.state() != QProcess.ProcessState.NotRunning:
                         pending_status = "Waiting for FFmpeg setup…"
-                    elif j.get("job_type") != "h3_image" and self._ffmpeg_setup_failed and not ffmpeg_tools_ready():
+                    elif self._ffmpeg_setup_failed and not ffmpeg_tools_ready():
                         pending_status = "FFmpeg setup failed"
-                    item=QTreeWidgetItem([job_label,self._fmt_clock(j.get("created_at")),pending_status,res,duration,seed,dependency,source,out,model]); item.setData(0,Qt.ItemDataRole.UserRole,j["id"]); self.pending_tree.addTopLevelItem(item)
-                    self._apply_queue_dependency_tooltips(item,j,6,7)
+                    item=QTreeWidgetItem([job_label,self._fmt_clock(j.get("created_at")),pending_status,res,seed,dependency,source,out,model]); item.setData(0,Qt.ItemDataRole.UserRole,j["id"]); self.pending_tree.addTopLevelItem(item)
+                    self._apply_queue_dependency_tooltips(item,j,5,6)
                 elif state in ("finished","failed","cancelled"):
                     counts["finished"]+=1
                     status="Finished" if state=="finished" else ("Cancelled" if state=="cancelled" else "Failed")
                     clip_duration = j.get("clip_duration")
-                    if clip_duration is None and state == "finished" and j.get("job_type") != "h3_image":
+                    if clip_duration is None and state == "finished":
                         clip_duration = self._probe_clip_duration(j.get("output"), j.get("frames"))
                         if clip_duration is not None:
                             j["clip_duration"] = clip_duration
@@ -2913,9 +2589,9 @@ class MainWindow(QMainWindow):
                     for c in range(item.columnCount()): item.setForeground(c,brush)
                 elif state=="interrupted":
                     counts["pending"]+=1
-                    item=QTreeWidgetItem([job_label,self._fmt_clock(j.get("created_at")),"Recovery pending",res,duration,seed,dependency,source,out,model]); item.setData(0,Qt.ItemDataRole.UserRole,j["id"]); self.pending_tree.addTopLevelItem(item)
+                    item=QTreeWidgetItem([job_label,self._fmt_clock(j.get("created_at")),"Recovery pending",res,seed,dependency,source,out,model]); item.setData(0,Qt.ItemDataRole.UserRole,j["id"]); self.pending_tree.addTopLevelItem(item)
                     item.setToolTip(0,"Interrupted by the previous application shutdown; recovery decision pending.")
-                    self._apply_queue_dependency_tooltips(item,j,6,7)
+                    self._apply_queue_dependency_tooltips(item,j,5,6)
                 if item is not None and state not in ("finished","failed","cancelled"):
                     for c in range(item.columnCount()): item.setForeground(c,normal_brush)
             if hasattr(self,"running_group"): self.running_group.setTitle(f"Running jobs ({counts['running']})")
@@ -2929,11 +2605,6 @@ class MainWindow(QMainWindow):
                 elif self._ffmpeg_setup_failed and not ffmpeg_tools_ready():
                     base += "  •  FFmpeg setup failed"
                 self.queue_summary.setText(base)
-            if getattr(self, "timeline_widget", None) is not None:
-                try:
-                    self.timeline_widget.sync_queue_jobs(self.queue_jobs)
-                except Exception as exc:
-                    self.append_log(f"Timeline status refresh warning: {exc}\n")
         finally:
             self.running_tree.setUpdatesEnabled(True); self.pending_tree.setUpdatesEnabled(True); self.finished_tree.setUpdatesEnabled(True)
             self.running_tree.viewport().update(); self.pending_tree.viewport().update(); self.finished_tree.viewport().update()
@@ -2956,13 +2627,10 @@ class MainWindow(QMainWindow):
             and self.proc
             and self.proc.state() != QProcess.ProcessState.NotRunning
         )
-        if running == self._builder_running_state:
-            return
         try:
             self.prompt_webview.page().runJavaScript(
                 f"window.__minimaxGenerationRunning = {'true' if running else 'false'};"
             )
-            self._builder_running_state = running
         except Exception:
             pass
 
@@ -3020,14 +2688,7 @@ class MainWindow(QMainWindow):
             delete=menu.addAction("Delete pending job")
         else:
             if job.get("state")=="finished" and Path(job.get("output","")).is_file():
-                play=menu.addAction("Preview image" if job.get("job_type") == "h3_image" else "Play clip")
-                open_output=menu.addAction("Open in output folder")
-                if job.get("job_type") != "h3_image":
-                    load_beatsync=menu.addAction("Load in BeatSyncFX")
-                    vsr_menu=menu.addMenu("Upscale with NVIDIA VSR")
-                    vsr_actions={vsr_menu.addAction(f"VSR x{k}"):("nvidia_vsr",k) for k in (1,2,3)}
-                    relay_menu=menu.addMenu("Upscale with RelayVSR")
-                    vsr_actions.update({relay_menu.addAction(f"RelayVSR x{k}"):("relayvsr",k) for k in (1,2,3,4)})
+                play=menu.addAction("Play clip")
                 loaded=(self.preview_path and Path(self.preview_path)==Path(job.get("output","")))
                 delete_disk=menu.addAction("Delete from disk + queue" + (" (currently loaded)" if loaded else ""))
             if job.get("state") in ("failed","cancelled"):
@@ -3040,41 +2701,13 @@ class MainWindow(QMainWindow):
         elif section=="running" and act==requeue: self._stop_running_job("requeue")
         elif section=="running" and act==cancel: self._stop_running_job("cancel")
         elif section=="pending" and act==delete:
-            if job.get("job_type") == "timeline_assembly":
-                try:
-                    concat = Path(str(job.get("timeline_assembly_concat") or ""))
-                    if concat.is_file(): concat.unlink()
-                except Exception:
-                    pass
-                if getattr(self, "timeline_widget", None) is not None:
-                    self.timeline_widget.mark_assembly_failed("Removed from queue")
             self.queue_jobs=[j for j in self.queue_jobs if j.get("id")!=job.get("id")]; self._save_queue_state(); self._refresh_queue_views()
-        elif section=="finished" and 'vsr_actions' in locals() and act in vsr_actions:
-            self._queue_vsr_finished_job(job, vsr_actions[act][1], vsr_actions[act][0])
         elif section=="finished" and 'play' in locals() and act==play: self._load_preview(job,autoplay=True)
-        elif section=="finished" and 'open_output' in locals() and act==open_output: self._open_finished_job_output(job)
-        elif section=="finished" and 'load_beatsync' in locals() and act==load_beatsync: self._load_finished_job_in_beatsync(job)
         elif section=="finished" and 'delete_disk' in locals() and act==delete_disk: self._delete_job_output(job)
         elif section=="finished" and 'reason' in locals() and act==reason: QMessageBox.information(self,"Job failure / stop reason",job.get("error") or job.get("cancel_reason") or "No detailed reason was recorded.")
         elif section=="finished" and 'remove_history' in locals() and act==remove_history:
             self.queue_jobs=[j for j in self.queue_jobs if j.get("id")!=job.get("id")]
             self._save_queue_state(); self._refresh_queue_views()
-
-    def _open_finished_job_output(self, job):
-        path = Path(str(job.get("output") or ""))
-        if not path.is_file():
-            QMessageBox.warning(self, "Open in output folder", "Output file is no longer on disk.")
-            return
-        path = path.resolve()
-        if os.name == "nt":
-            try:
-                # Open Explorer with this specific job's output selected.
-                subprocess.Popen(f'explorer.exe /select,"{path}"')
-                return
-            except OSError:
-                pass
-        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent))):
-            QMessageBox.warning(self, "Open in output folder", f"Unable to open the output folder:\n{path.parent}")
 
     def _show_job_info(self, job):
         dlg=QDialog(self); dlg.setWindowTitle("Queue job details"); dlg.resize(760,560); lay=QVBoxLayout(dlg)
@@ -3088,156 +2721,33 @@ class MainWindow(QMainWindow):
         if not job or job.get("state")!="finished": return
         self._load_preview(job,autoplay=True)
 
-    def _load_preview(self,job,autoplay=False,trim_in=None,trim_out=None,volume=1.0,playback_rate=1.0):
+    def _load_preview(self,job,autoplay=False):
         path=Path(job.get("output",""))
-        if getattr(self, "audio_output", None) is not None:
-            try:
-                self.audio_output.setVolume(max(0.0, min(1.0, float(volume))))
-            except Exception:
-                pass
         if not path.is_file(): QMessageBox.warning(self,"Preview","Output file is no longer on disk."); return
-        is_image = path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".bmp")
-        pix = QPixmap(str(path)) if is_image and self.media_player is not None else None
-        if pix is not None and pix.isNull():
-            QMessageBox.warning(self, "Preview", "Unable to load " + path.name); return
         self.preview_path=str(path)
-        if self.media_player is not None:
-            self.media_player.stop()
-            if getattr(self, "preview_image_item", None) is not None:
-                self.preview_scene.removeItem(self.preview_image_item)
-                self.preview_image_item = None
-            if is_image and self.video_item.scene() is self.preview_scene:
-                self.preview_scene.removeItem(self.video_item)
-            elif not is_image and self.video_item.scene() is None:
-                self.preview_scene.addItem(self.video_item)
-            for control in (self.preview_play, self.preview_stop, self.preview_repeat, self.preview_slider):
-                control.setEnabled(not is_image)
-            if is_image:
-                self.media_player.setSource(QUrl())
-                self.preview_image_item = self.preview_scene.addPixmap(pix)
-                self.preview_scene.setSceneRect(self.preview_image_item.boundingRect())
-                self.preview_label.setText(path.name)
-                self.preview_time.setText("Image")
-                self.preview_view.reset_view()
-                return
-            self.preview_scene.setSceneRect(self.video_item.boundingRect())
-        elif is_image:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve()))); return
-        try:
-            start_ms=max(0,int(round(float(trim_in or 0.0)*1000.0)))
-        except Exception:
-            start_ms=0
-        try:
-            end_ms=int(round(float(trim_out)*1000.0)) if trim_out is not None else None
-        except Exception:
-            end_ms=None
-        if end_ms is not None and end_ms <= start_ms:
-            end_ms=None
-        self._preview_trim_start_ms=start_ms
-        self._preview_trim_end_ms=end_ms
-        if self.media_player is not None:
-            try:
-                rate = max(0.5, min(2.0, float(playback_rate or 1.0)))
-                self.media_player.setPlaybackRate(rate)
-            except Exception:
-                try:
-                    self.media_player.setPlaybackRate(1.0)
-                except Exception:
-                    pass
         if self.media_player is None:
-            # External playback cannot enforce an in/out range, so only use it for
-            # ordinary untrimmed previews. The embedded preview pane is the normal
-            # GrizzlyMax path and supports the exact trim window below.
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve()))); return
-        self.media_player.setSource(QUrl.fromLocalFile(str(path.resolve())))
-        self.preview_label.setText(path.name)
-        self.preview_view.reset_view()
-        if start_ms > 0:
-            self.media_player.setPosition(start_ms)
-        if autoplay:
-            self.media_player.play()
-
-    def _preview_bounds(self):
-        if not self.media_player:
-            return 0, 0
-        duration=max(0,int(self.media_player.duration()))
-        start=max(0,min(int(getattr(self,"_preview_trim_start_ms",0) or 0),duration))
-        raw_end=getattr(self,"_preview_trim_end_ms",None)
-        end=duration if raw_end is None else max(start,min(int(raw_end),duration))
-        return start,end
-
-    def _preview_seek_relative(self,value):
-        if not self.media_player:
-            return
-        start,end=self._preview_bounds()
-        target=max(start,min(start+int(value),end))
-        self.media_player.setPosition(target)
-
-    def _open_preview_fullscreen(self):
-        if getattr(self, "preview_image_item", None) is not None:
-            dialog = ImagePreviewDialog("Image preview", self)
-            dialog.set_image(self.preview_path)
-            dialog.toggle_fullscreen()
-            dialog.exec(); return
-        if not self.media_player or not self.preview_path:
-            QMessageBox.information(self, "Preview", "Load a video in the preview first.")
-            return
-        if not hasattr(self, "_preview_fullscreen_dialog") or self._preview_fullscreen_dialog is None:
-            self._preview_fullscreen_dialog = VideoFullscreenDialog(self)
-        self._preview_fullscreen_dialog.open_fullscreen()
+        self.media_player.setSource(QUrl.fromLocalFile(str(path.resolve()))); self.preview_label.setText(path.name); self.preview_view.reset_view()
+        if autoplay: self.media_player.play()
 
     def _preview_toggle(self):
         if not self.media_player: return
-        if self.media_player.playbackState()==QMediaPlayer.PlaybackState.PlayingState:
-            self.media_player.pause()
-        else:
-            start,end=self._preview_bounds()
-            pos=int(self.media_player.position())
-            if pos < start or (end > start and pos >= end):
-                self.media_player.setPosition(start)
-            self.media_player.play()
-    def _preview_duration_changed(self,d):
-        if getattr(self, "preview_image_item", None) is not None: return
-        start,end=self._preview_bounds()
-        self.preview_slider.setRange(0,max(0,end-start))
-        if self.media_player and int(self.media_player.position()) < start:
-            self.media_player.setPosition(start)
-        self._preview_position_changed(self.media_player.position() if self.media_player else 0)
+        if self.media_player.playbackState()==QMediaPlayer.PlaybackState.PlayingState: self.media_player.pause()
+        else: self.media_player.play()
+    def _preview_duration_changed(self,d): self.preview_slider.setRange(0,max(0,int(d))); self._preview_position_changed(self.media_player.position() if self.media_player else 0)
     def _preview_position_changed(self,p):
-        if getattr(self, "preview_image_item", None) is not None: return
         if not self.media_player: return
-        start,end=self._preview_bounds()
-        p=int(p)
-        # Timeline clip previews honor the non-destructive trim window.  Stop at
-        # trim_out rather than continuing through the remainder of the source.
-        if end > start and p >= end:
-            if self.media_player.playbackState()==QMediaPlayer.PlaybackState.PlayingState:
-                if self.preview_repeat.isChecked():
-                    self.media_player.setPosition(start); return
-                self.media_player.pause()
-            if p != end:
-                self.media_player.setPosition(end)
-            p=end
-        relative=max(0,min(p-start,max(0,end-start)))
-        if not self.preview_slider.isSliderDown(): self.preview_slider.setValue(relative)
+        if not self.preview_slider.isSliderDown(): self.preview_slider.setValue(int(p))
         def fmt(ms):
             sec=max(0,int(ms)//1000); return f"{sec//60:02d}:{sec%60:02d}"
-        self.preview_time.setText(f"{fmt(relative)} / {fmt(max(0,end-start))}")
+        self.preview_time.setText(f"{fmt(p)} / {fmt(self.media_player.duration())}")
     def _preview_media_status(self,status):
-        if getattr(self, "preview_image_item", None) is not None: return
-        if self.media_player and status==QMediaPlayer.MediaStatus.EndOfMedia and self.preview_repeat.isChecked():
-            start,_end=self._preview_bounds(); self.media_player.setPosition(start); self.media_player.play()
+        if self.media_player and status==QMediaPlayer.MediaStatus.EndOfMedia and self.preview_repeat.isChecked(): self.media_player.setPosition(0); self.media_player.play()
 
     def _delete_job_output(self,job):
         path=Path(job.get("output",""))
         if self.preview_path and Path(self.preview_path)==path and self.media_player:
             self.media_player.stop(); self.media_player.setSource(QUrl()); self.preview_path=""; self.preview_label.setText("Preview unloaded.")
-            if getattr(self, "preview_image_item", None) is not None:
-                self.preview_scene.removeItem(self.preview_image_item); self.preview_image_item = None
-                if self.video_item.scene() is None: self.preview_scene.addItem(self.video_item)
-                self.preview_scene.setSceneRect(self.video_item.boundingRect())
-                for control in (self.preview_play, self.preview_stop, self.preview_repeat, self.preview_slider): control.setEnabled(True)
-                self.preview_view.reset_view()
         try:
             if path.is_file():
                 path.unlink()
@@ -3250,52 +2760,6 @@ class MainWindow(QMainWindow):
             self._refresh_queue_views()
         except Exception as exc:
             QMessageBox.critical(self,"Delete failed",str(exc))
-
-    def _cancel_all_jobs(self):
-        ans = QMessageBox.question(
-            self,
-            "Cancel all",
-            "This will cancel current run and delete all pending jobs.\nAre you sure ?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if ans != QMessageBox.StandardButton.Yes:
-            return
-
-        # Remove pending work first so the normal process-finished callback cannot
-        # immediately advance to another queued job while the active process stops.
-        pending_assemblies = [j for j in self.queue_jobs if j.get("state") == "pending" and j.get("job_type") == "timeline_assembly"]
-        for assembly_job in pending_assemblies:
-            try:
-                concat = Path(str(assembly_job.get("timeline_assembly_concat") or ""))
-                if concat.is_file(): concat.unlink()
-            except Exception:
-                pass
-        if pending_assemblies and getattr(self, "timeline_widget", None) is not None:
-            self.timeline_widget.mark_assembly_failed("Cancelled")
-        self.queue_jobs = [j for j in self.queue_jobs if j.get("state") != "pending"]
-        self._save_queue_state()
-        self._refresh_queue_views()
-
-        if self.proc and self.proc.state() != QProcess.ProcessState.NotRunning:
-            self._stop_running_job("cancel")
-        else:
-            self.status.setText("Queue ready")
-
-    def _reset_queue_counter(self):
-        ans = QMessageBox.warning(
-            self,
-            "Reset queue counter",
-            "This resets the render counter to Job #1. Existing job numbers and queue dependencies are kept unchanged. The next new render will use Job #1.",
-            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel,
-        )
-        if ans != QMessageBox.StandardButton.Ok:
-            return
-        # Reset only the visible render counter, not stable adapter tickets.
-        self._next_render_number_value = 1
-        self._save_queue_state()
-        self.status.setText("Render counter reset; next new render will be Job #1")
 
     def _clear_finished_jobs(self):
         # Queue-history cleanup only; generated files remain untouched.
@@ -3313,44 +2777,25 @@ class MainWindow(QMainWindow):
         self.queue_jobs=[j for j in self.queue_jobs if j.get("state") != "cancelled"]
         self._save_queue_state(); self._refresh_queue_views()
 
-    def _checkpoint_queue_progress(self):
-        """Coalesce progress, retaining the last checkpoint's five-second floor."""
-        remaining = 5.0 - (time.monotonic() - self._queue_last_saved)
-        if remaining <= 0:
-            self._save_queue_state()
-        elif not self._queue_save_timer.isActive():
-            self._queue_save_timer.start(max(1, int(remaining * 1000) + 1))
-
     def _save_queue_state(self):
-        # Existing callers represent structural/state changes and stay immediate.
-        self._queue_save_timer.stop()
-        # Rate-limit failed progress writes too (for example a full drive).
-        self._queue_last_saved = time.monotonic()
+        if self._framevision_queue_mode():
+            return
+        PRESET_DIR.mkdir(parents=True,exist_ok=True)
         try:
-            PRESET_DIR.mkdir(parents=True,exist_ok=True)
             self._ensure_queue_job_numbers()
-            payload=json.dumps({"version":4,"saved_at":time.time(),"next_job_number":self._next_job_number_value,"next_render_number":self._next_render_number_value,"jobs":self.queue_jobs},indent=2,ensure_ascii=False)
+            payload=json.dumps({"version":3,"saved_at":time.time(),"next_job_number":self._next_job_number_value,"jobs":self.queue_jobs},indent=2,ensure_ascii=False)
             tmp=QUEUE_FILE.with_suffix(QUEUE_FILE.suffix+".tmp")
             tmp.write_text(payload,encoding="utf-8")
             os.replace(str(tmp),str(QUEUE_FILE))
-            self._queue_last_saved = time.monotonic()
         except Exception as exc:
             if hasattr(self,"log"): self.append_log(f"Queue save warning: {exc}\n")
 
     def _load_queue_state(self):
+        if self._framevision_queue_mode():
+            return
         if not QUEUE_FILE.is_file(): self._refresh_queue_views(); return
         try:
-            data=json.loads(QUEUE_FILE.read_text(encoding="utf-8"))
-            if not isinstance(data, dict) or not isinstance(data.get("jobs"), list):
-                raise ValueError("Queue JSON has no valid jobs array; refusing to overwrite")
-            # Keep one known-good snapshot before automatic pruning/migration.
-            # Updates must never package either the queue or its backup.
-            backup_path=QUEUE_FILE.with_suffix(QUEUE_FILE.suffix+".bak")
-            import shutil
-            shutil.copy2(str(QUEUE_FILE), str(backup_path))
-            self.queue_jobs=list(data["jobs"]); self._next_job_number_value=max(1,int(data.get("next_job_number") or 1))
-            self._ensure_queue_job_numbers()
-            self._migrate_render_numbers(data)
+            data=json.loads(QUEUE_FILE.read_text(encoding="utf-8")); self.queue_jobs=list(data.get("jobs",[])); self._next_job_number_value=max(1,int(data.get("next_job_number") or 1))
             # Migrate queue entries created before the inference launchers moved into helpers/.
             for j in self.queue_jobs:
                 args=j.get("args")
@@ -3360,56 +2805,16 @@ class MainWindow(QMainWindow):
             # A process cannot still belong to this freshly-started GUI. Preserve it as interrupted until user decides.
             for j in self.queue_jobs:
                 if j.get("state")=="running": j["state"]="interrupted"; j["cancel_reason"]="Application closed while this job was running."
-
-            # Keep restart history compact: all active/pending work is retained, while
-            # only the newest 50 terminal results are remembered. A terminal result
-            # referenced by an active/pending job is also retained so dependency chains
-            # cannot be broken merely by restarting the GUI.
-            terminal_states = {"finished", "failed", "cancelled"}
-            active_jobs = [j for j in self.queue_jobs if j.get("state") not in terminal_states]
-            required_terminal_ids = set()
-            active_ids = {j.get("id") for j in active_jobs if j.get("id")}
-            # Walk dependency links transitively because a pending chain can point to a
-            # completed job which itself points to an older completed job.
-            by_id = {j.get("id"): j for j in self.queue_jobs if j.get("id")}
-            frontier = list(active_ids)
-            seen = set(frontier)
-            while frontier:
-                jid = frontier.pop()
-                job = by_id.get(jid)
-                if not job:
-                    continue
-                dep_id = job.get("continue_from_job_id")
-                if dep_id and dep_id not in seen:
-                    seen.add(dep_id)
-                    dep = by_id.get(dep_id)
-                    if dep:
-                        if dep.get("state") in terminal_states:
-                            required_terminal_ids.add(dep_id)
-                        frontier.append(dep_id)
-
-            terminal_jobs = [j for j in self.queue_jobs if j.get("state") in terminal_states]
-            terminal_jobs.sort(key=lambda j: float(j.get("finished_at") or j.get("created_at") or 0), reverse=True)
-            keep_terminal_ids = {j.get("id") for j in terminal_jobs[:50] if j.get("id")} | required_terminal_ids
-            self.queue_jobs = [
-                j for j in self.queue_jobs
-                if j.get("state") not in terminal_states or j.get("id") in keep_terminal_ids
-            ]
             self._ensure_queue_job_numbers()
         except Exception as exc:
-            # Never replace a damaged queue database with an empty queue on startup.
-            # The original file remains available for recovery.
-            if hasattr(self,"log"): self.append_log(f"Queue load warning (original preserved): {exc}\n")
-            self._refresh_queue_views()
-            return
+            self.queue_jobs=[]
+            if hasattr(self,"log"): self.append_log(f"Queue load warning: {exc}\n")
         self._refresh_queue_views()
         self._save_queue_state()
 
     def _recover_interrupted_job(self):
-        if self._ffmpeg_setup_proc is not None:
-            self._ffmpeg_recovery_deferred = True
+        if self._framevision_queue_mode():
             return
-        self._ffmpeg_recovery_deferred = False
         interrupted=[j for j in self.queue_jobs if j.get("state")=="interrupted"]
         if interrupted:
             job=interrupted[-1]
@@ -3423,18 +2828,15 @@ class MainWindow(QMainWindow):
             self._save_queue_state(); self._refresh_queue_views()
         self._start_next_pending()
 
-    def _ensure_ffmpeg_async(self, force=False):
+    def _ensure_ffmpeg_async(self):
         """Install/verify the app-local FFmpeg toolset without blocking the GUI."""
-        if self.proc and self.proc.state() != QProcess.ProcessState.NotRunning:
-            return False
-        if not force and ffmpeg_tools_ready() and (ffmpeg_bundle_current() or getattr(self, "_ffmpeg_migration_attempted", False)):
+        if ffmpeg_tools_ready():
             return True
         if self._ffmpeg_setup_proc and self._ffmpeg_setup_proc.state() != QProcess.ProcessState.NotRunning:
             return False
         if not PYTHON.is_file():
             return False
 
-        self._ffmpeg_migration_attempted = True
         FFMPEG_BIN_DIR.mkdir(parents=True, exist_ok=True)
         self._ffmpeg_setup_output = ""
         self._ffmpeg_setup_status = "Preparing local FFmpeg tools…"
@@ -3444,21 +2846,20 @@ class MainWindow(QMainWindow):
         popup = QMessageBox(self)
         popup.setWindowTitle("Preparing FFmpeg tools")
         popup.setIcon(QMessageBox.Icon.Information)
-        popup.setText("Preparing the NVENC-compatible FFmpeg bundle.")
+        popup.setText("MiniMax H3 needs its local FFmpeg tools.")
         popup.setInformativeText(
             "Downloading and preparing ffmpeg.exe, ffprobe.exe and ffplay.exe in:\n"
-            f"{FFMPEG_BIN_DIR}\n\nPlease leave this window open until setup completes."
+            f"{FFMPEG_BIN_DIR}\n\nYou can close this message; setup will continue in the background."
         )
         popup.setStandardButtons(QMessageBox.StandardButton.Close)
-        popup.setModal(True)
-        popup.button(QMessageBox.StandardButton.Close).setEnabled(False)
+        popup.setModal(False)
         popup.show()
         self._ffmpeg_setup_popup = popup
 
         proc = QProcess(self)
         proc.setWorkingDirectory(str(ROOT))
         proc.setProgram(str(PYTHON))
-        proc.setArguments(["-m", "runtime.ensure_ffmpeg"] + (["--force"] if force else []))
+        proc.setArguments(["-m", "runtime.ensure_ffmpeg"])
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self._ffmpeg_setup_proc = proc
 
@@ -3482,16 +2883,14 @@ class MainWindow(QMainWindow):
                 self._refresh_queue_views()
             if lines and self._ffmpeg_setup_popup is popup and popup.isVisible():
                 popup.setInformativeText(
-                    "Installing the local FFmpeg tools in presets/bin. Please leave this window open until setup completes.\n\n"
+                    "Installing the local FFmpeg tools in presets\bin. You can close this message; setup continues.\n\n"
                     + lines[-1]
                 )
 
         def setup_done(code, status):
             read_setup_output()
             ready = ffmpeg_tools_ready()
-            success = code == 0 and status == QProcess.ExitStatus.NormalExit and ready
-            popup.button(QMessageBox.StandardButton.Close).setEnabled(True)
-            if success:
+            if ready:
                 self._ffmpeg_setup_failed = False
                 self._ffmpeg_setup_status = "FFmpeg tools ready"
                 self.status.setText("FFmpeg tools ready")
@@ -3502,7 +2901,7 @@ class MainWindow(QMainWindow):
                     )
             else:
                 self._ffmpeg_setup_failed = True
-                self._ffmpeg_setup_status = "FFmpeg setup failed (original tools retained if available)"
+                self._ffmpeg_setup_status = "FFmpeg setup failed"
                 self.status.setText("FFmpeg setup failed")
                 detail = self._ffmpeg_setup_output.strip().splitlines()[-1] if self._ffmpeg_setup_output.strip() else f"Setup exited with code {code}."
                 QMessageBox.critical(
@@ -3511,17 +2910,12 @@ class MainWindow(QMainWindow):
                     f"\n\nExpected files:\n{FFMPEG_BIN_DIR / 'ffmpeg.exe'}\n{FFMPEG_BIN_DIR / 'ffprobe.exe'}\n{FFMPEG_BIN_DIR / 'ffplay.exe'}"
                 )
             self._ffmpeg_setup_proc = None
-            popup.setModal(False)
-            popup.close()
             self._refresh_queue_views()
-            if getattr(self, "_ffmpeg_recovery_deferred", False):
-                QTimer.singleShot(0, self._recover_interrupted_job)
-            elif ready:
+            if ready:
                 QTimer.singleShot(0, self._start_next_pending)
 
         proc.readyReadStandardOutput.connect(read_setup_output)
         proc.finished.connect(setup_done)
-        proc.errorOccurred.connect(lambda error: setup_done(-1, QProcess.ExitStatus.CrashExit) if error == QProcess.ProcessError.FailedToStart else None)
         self.status.setText("Preparing FFmpeg tools…")
         proc.start()
         return False
@@ -3530,26 +2924,20 @@ class MainWindow(QMainWindow):
         # "Continue last result" should ignore cancelled tests.  Everything else
         # still counts as the latest prior queue job, including failed jobs, so
         # a failure in the chain stops continuation instead of silently skipping it.
-        # Only native H3 generation outputs can be used as H3 latent/frame
-        # continuation predecessors. A queued VSR upscale, timeline assembly, or
-        # other helper task is not the last H3 result, even if queued later.
-        candidates=[j for j in self.queue_jobs
-                    if j.get("state") != "cancelled"
-                    and not j.get("job_type")
-                    and j.get("mode") in (0, 1, 2)]
+        candidates=[j for j in self.queue_jobs if j.get("state") != "cancelled"]
         if not candidates:
             return None
         return max(candidates, key=lambda j: float(j.get("created_at") or 0))
 
     def _start_next_pending(self):
-        if self._ffmpeg_setup_proc is not None: return
-        if not ffmpeg_bundle_current() and not getattr(self, "_ffmpeg_migration_attempted", False):
-            self._ensure_ffmpeg_async(); return
         if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning: return
-        if getattr(self, "_codex_defer_start", False):
-            return
         if self.proc and self.proc.state()!=QProcess.ProcessState.NotRunning: return
-        
+        if self._framevision_queue_mode():
+            self.current_job_id=None; self.gen.setEnabled(True); self.cancel.setEnabled(False)
+            return
+        if not ffmpeg_tools_ready():
+            self._ensure_ffmpeg_async()
+            return
         # Chained jobs are dependency-driven, not folder-driven. A pending job that
         # references another queued job is runnable only after that exact job finishes.
         # This also survives a requeue operation that temporarily changes list order.
@@ -3557,11 +2945,11 @@ class MainWindow(QMainWindow):
         for candidate in self.queue_jobs:
             if candidate.get("state") != "pending":
                 continue
-            dep_id = candidate.get("vsr_after_job_id") or (candidate.get("continue_from_job_id") if candidate.get("continue_last_result") else None)
+            dep_id = candidate.get("continue_from_job_id") if candidate.get("continue_last_result") else None
             if dep_id:
                 dep = self._job_by_id(dep_id)
                 if dep is None:
-                    candidate["state"]="failed"; candidate["phase"]="Failed"; candidate["finished_at"]=time.time(); candidate["error"]=f"Continue dependency {('Job #' + str(candidate['continue_from_render_number'])) if candidate.get('continue_from_render_number') else 'job'} no longer exists in the queue history."; queue_changed=True; continue
+                    candidate["state"]="failed"; candidate["phase"]="Failed"; candidate["finished_at"]=time.time(); candidate["error"]=f"Continue dependency Job #{candidate.get('continue_from_job_number') or '?'} no longer exists in the queue history."; queue_changed=True; continue
                 if dep.get("state") in ("failed","cancelled"):
                     candidate["state"]="failed"; candidate["phase"]="Failed"; candidate["finished_at"]=time.time(); candidate["error"]=f"Dependency {self._job_number_text(dep)} did not finish successfully ({dep.get('state')})."; queue_changed=True; continue
                 if dep.get("state") != "finished":
@@ -3572,11 +2960,7 @@ class MainWindow(QMainWindow):
         if queue_changed:
             self._save_queue_state(); self._refresh_queue_views()
         if not job:
-            self.current_job_id=None; self._sync_main_generate_button(); self.cancel.setEnabled(False); return
-        if job.get("job_type") != "h3_image" and not ffmpeg_tools_ready():
-            self._ensure_ffmpeg_async(); return
-        if job.get("job_type") == "h3_image":
-            self._unload_prompt_builder_llm_for_generation()
+            self.current_job_id=None; self.gen.setEnabled(True); self.cancel.setEnabled(False); return
         run_args=list(job.get("args",[]))
         continue_source=""
         if job.get("continue_last_result"):
@@ -3585,119 +2969,21 @@ class MainWindow(QMainWindow):
         else:
             continue_source=str(job.get("manual_continue_video") or "")
         if continue_source:
-            run_args += ["--continue-video", continue_source, "--continue-context-frames", str(int(job.get("continue_context_frames") or 90))]
-            # Apply timeline predecessor edits to BOTH explicit and queue-chained sources.
-            # The worker trims decoded frames and audio before continuation; the
-            # original untrimmed H3 latent cannot safely be used after a cut.
-            if job.get("timeline_generation_mode") == "continue":
-                # Do not use an MP4's physical ending when the predecessor is
-                # visibly trimmed on the timeline. Log the exact effective cut.
-                trim_start = job.get("timeline_previous_trim_in")
-                trim_end = job.get("timeline_previous_trim_out")
-                # Resolve the currently visible predecessor at execution time. Saved
-                # queue jobs may predate the trim metadata, or their metadata may
-                # be stale after the user adjusts a clip while jobs are pending.
-                # Do not silently fall back to the original MP4's physical end.
-                timeline_project = getattr(getattr(self, "timeline_widget", None), "project", {}) or {}
-                timeline_clips = timeline_project.get("clips") or []
-                target_id = str(job.get("timeline_clip_id") or "")
-                target_index = next((i for i, item in enumerate(timeline_clips)
-                                     if str(item.get("id") or "") == target_id), -1)
-                if target_index > 0:
-                    predecessor = timeline_clips[target_index - 1]
-                    predecessor_output = str(predecessor.get("output") or predecessor.get("start_source_video") or "")
-                    if predecessor_output and Path(predecessor_output).resolve() == Path(continue_source).resolve():
-                        trim_start = predecessor.get("trim_in")
-                        trim_end = predecessor.get("trim_out")
-                        self.append_log(
-                            f"[TIMELINE CONTINUATION] Live predecessor trim for {job.get('timeline_clip_name')}: "
-                            f"{float(trim_start or 0.0):.3f}s to "
-                            f"{float(trim_end):.3f}s\n" if trim_end is not None else
-                            f"[TIMELINE CONTINUATION] Live predecessor has natural endpoint for {job.get('timeline_clip_name')}\n"
-                        )
-                    else:
-                        self.append_log("[TIMELINE CONTINUATION] Source mismatch; using queued predecessor trim metadata.\n")
-                if trim_start is not None:
-                    run_args += ["--continue-trim-in", str(float(trim_start))]
-                if trim_end is not None:
-                    run_args += ["--continue-trim-out", str(float(trim_end))]
-                self.append_log(
-                    f"[TIMELINE CONTINUATION] Clip {job.get('timeline_clip_name')}: "
-                    f"source={continue_source} | visible range "
-                    f"{float(trim_start or 0.0):.3f}s to "
-                    f"{float(trim_end):.3f}s" if trim_end is not None else
-                    f"[TIMELINE CONTINUATION] Clip {job.get('timeline_clip_name')}: "
-                    f"source={continue_source} | start={float(trim_start or 0.0):.3f}s, natural end"
-                )
-                self.append_log("\n")
-            # Audio memory depends on a usable video predecessor, not on whether
-            # the predecessor is queued or an already-finished Timeline MP4.
-            # The normal GUI supports both source types; Timeline must too.
-            if job.get("continue_audio_memory"):
+            run_args += ["--continue-video", continue_source, "--continue-context-frames", str(int(job.get("continue_context_frames") or 39))]
+            if job.get("continue_last_result") and job.get("continue_audio_memory"):
                 run_args += ["--continue-audio-memory"]
-            if job.get("latent_continuation"):
-                run_args += ["--latent-continuation"]
-                if job.get("combine_frames_latent"):
-                    run_args += ["--combine-frames-latent"]
             if job.get("glue_results"):
                 run_args += ["--glue-source", continue_source]
             job["resolved_continue_source"] = continue_source
         job["state"]="running"; job["started_at"]=time.time(); job["finished_at"]=None; job["progress"]=None; job["phase"]="Starting"; job["step_now"]=None; job["step_total"]=job.get("steps"); job["log_tail"]=""; self.current_job_id=job["id"]; self._termination_action=None; self._proc_buffer=""
         # The queue timer has started, so update the always-visible HUD immediately
         # instead of waiting for its next periodic refresh.
-        if hasattr(self, "system_hud"):
+        if hasattr(self, "system_hud") and isinstance(self.system_hud, SystemHud):
             self.system_hud.refresh()
-        self.proc=QProcess(self); self.proc.setWorkingDirectory(str(ROOT))
-        env = QProcessEnvironment.systemEnvironment()
-        env.insert("PYTHONUNBUFFERED", "1")
-        if job.get("job_type") == "h3_image":
-            env.remove("PYTHONPATH")
-            env.insert("PYTHONNOUSERSITE", "1")
-            env.insert("PYTHONUTF8", "1")
-        self.proc.setProcessEnvironment(env)
-        queue_program = str(job.get("queue_program") or "").strip()
-        self.proc.setProgram(queue_program if queue_program else str(PYTHON))
-        self.proc.setArguments(run_args); self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.proc=QProcess(self); self.proc.setWorkingDirectory(str(ROOT)); self.proc.setProgram(str(PYTHON)); self.proc.setArguments(run_args); self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.proc.readyReadStandardOutput.connect(self._process_output); self.proc.finished.connect(self._finished)
-        def record_worker_start():
-            if self.current_job_id != job["id"] or job.get("state") != "running":
-                return
-            self._record_render_start(job)
-            self._save_queue_state()
-            self._refresh_queue_views()
-        self.proc.started.connect(record_worker_start)
-        if job.get("job_type") == "timeline_assembly":
-            trace_job_number = job.get("job_number")
-            def _on_assembly_started():
-                self._assembly_trace(f"QPROCESS STARTED job={trace_job_number} pid={int(self.proc.processId()) if self.proc else 'none'}")
-            def _on_assembly_error(error):
-                description = self.proc.errorString() if self.proc else str(error)
-                self._assembly_trace(f"QPROCESS ERROR job={trace_job_number} code={error} detail={description!r}")
-                self.append_log(f"[Assembly diagnostic] Process error: {description}\n")
-            self.proc.started.connect(_on_assembly_started)
-            self.proc.errorOccurred.connect(_on_assembly_error)
-            self._assembly_trace(f"QPROCESS CONFIGURED job={trace_job_number} exe={self.proc.program()!r} args={len(run_args)} workdir={str(ROOT)!r}")
         self._start_job_log_file(job)
-        self.cancel.setEnabled(True); self._sync_main_generate_button()
-        if job.get("job_type") == "timeline_assembly":
-            job["phase"] = "Assembling timeline"
-            if getattr(self, "timeline_widget", None) is not None:
-                self.timeline_widget.mark_assembly_started(job.get("output"))
-            self.status.setText("Queue: assembling timeline…")
-            self.append_log(f"\n=== QUEUE START: TIMELINE ASSEMBLY ===\nOutput: {job.get('output')}\n")
-        else:
-            self.status.setText("Queue: generating…")
-            self.append_log(f"\n=== QUEUE START ===\nOutput: {job.get('output')}\n")
-        self._save_queue_state(); self._refresh_queue_views()
-        if job.get("job_type") == "timeline_assembly":
-            self._assembly_trace(f"QPROCESS START CALL job={job.get('job_number')}")
-        def launch_error(error):
-            if error == QProcess.ProcessError.FailedToStart and self.current_job_id == job["id"]:
-                self.append_log("ERROR: " + self.proc.errorString() + "\n")
-                job["log_tail"] = self.proc.errorString()
-                self._finished(1, QProcess.ExitStatus.CrashExit)
-        if job.get("job_type") in ("h3_image", "relayvsr"): self.proc.errorOccurred.connect(launch_error)
-        self.proc.start()
+        self.cancel.setEnabled(True); self.gen.setEnabled(True); self.status.setText("Queue: generating…"); self.append_log(f"\n=== QUEUE START ===\nOutput: {job.get('output')}\n"); self._save_queue_state(); self._refresh_queue_views(); self.proc.start()
 
     def _stop_running_job(self, action):
         if not self.proc or self.proc.state()==QProcess.ProcessState.NotRunning: return
@@ -3714,14 +3000,113 @@ class MainWindow(QMainWindow):
         preferred=[x for x in lines if any(k in x.lower() for k in ("error","failed","exception","traceback","not found","missing"))]
         return (preferred[-1] if preferred else (lines[-1] if lines else f"Process exited with code {code}"))[:1500]
 
-    def _music_clip_generation_settings(self):
-        """Single source of truth for Music Clip Creator generation jobs.
+    def _framevision_queue_mode(self):
+        return bool(self._embedded and USE_FRAMEVISION_QUEUE)
 
-        Return the live main-GUI configuration. The main GUI already persists this
-        state on normal save/generate/close paths, while Music Clip jobs consume the
-        exact same in-memory settings immediately.
-        """
-        return self.settings_dict()
+    def _sync_queue_preview_setting_visibility(self):
+        show = bool(self.play_result_finished.isChecked()) and not self._framevision_queue_mode()
+        self.play_result_queue_player.setVisible(show)
+        if self._framevision_queue_mode():
+            self.play_result_queue_player.setChecked(False)
+
+    def _set_framevision_queue_mode(self, enabled):
+        enabled = bool(enabled and self._embedded)
+        # Keep the newer Music Clip Creator tab. Only the MiniMax internal Queue
+        # tab is hidden while FrameVision owns generation scheduling.
+        try:
+            self.tabs.setTabVisible(2, not enabled)
+        except Exception:
+            pass
+        self.cancel.setVisible(not enabled)
+        self.play_result_finished.setVisible(not enabled)
+        if enabled:
+            self.play_result_queue_player.setChecked(False)
+            self.status.setText("FrameVision queue enabled — manage jobs in FrameVision Queue")
+        else:
+            self.status.setText("MiniMax internal queue enabled")
+        self._sync_queue_preview_setting_visibility()
+
+    def _framevision_queue_job_records(self):
+        if not self._embedded:
+            return []
+        records = []
+        jobs_root = ROOT / "jobs"
+        state_map = {"pending":"pending", "running":"running", "done":"finished", "failed":"failed"}
+        for folder, state in state_map.items():
+            d = jobs_root / folder
+            if not d.is_dir():
+                continue
+            for jp in d.glob("*.json"):
+                if jp.name.endswith(".progress.json") or jp.name.startswith("_"):
+                    continue
+                try:
+                    data = json.loads(jp.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if str(data.get("type") or "").lower() not in ("minimax_h3_generate", "minimax_h3"):
+                    continue
+                data = dict(data)
+                data["state"] = state
+                data["_queue_file"] = str(jp)
+                try:
+                    data["_queue_mtime"] = jp.stat().st_mtime
+                except Exception:
+                    data["_queue_mtime"] = 0.0
+                records.append(data)
+        return records
+
+    def _latest_framevision_minimax_job(self):
+        records = [j for j in self._framevision_queue_job_records() if str(j.get("status") or "").lower() not in ("cancelled", "canceled")]
+        if not records:
+            return None
+        def key(j):
+            created = j.get("created_at")
+            try:
+                if isinstance(created, (int, float)):
+                    return float(created)
+            except Exception:
+                pass
+            return float(j.get("_queue_mtime") or 0.0)
+        return max(records, key=key)
+
+    def _framevision_reserved_outputs(self):
+        out = set()
+        for j in self._framevision_queue_job_records():
+            a = j.get("args") or {}
+            p = j.get("produced") or j.get("output") or a.get("outfile") or a.get("out_file") or a.get("output")
+            if p:
+                try:
+                    out.add(str(Path(str(p)).resolve()).lower())
+                except Exception:
+                    pass
+        # Combined TaoMate jobs use the existing generic command queue.
+        # Reserve their final files too, without adding them to MiniMax's
+        # continuation history (the restored resolution is different).
+        for folder in ("pending", "running", "done", "failed"):
+            for jp in (ROOT / "jobs" / folder).glob("*.json"):
+                try:
+                    record = json.loads(jp.read_text(encoding="utf-8"))
+                    args = record.get("args") or {}
+                    if args.get("minimax_taomate"):
+                        target = args.get("outfile")
+                        if target: out.add(str(Path(target).resolve()).lower())
+                except (OSError, ValueError, TypeError, AttributeError):
+                    pass
+        return out
+
+    def _enqueue_framevision_minimax_job(self, job):
+        try:
+            from helpers.queue_adapter import enqueue_minimax_h3_job
+        except Exception:
+            try:
+                import queue_adapter as _qa
+                enqueue_minimax_h3_job = _qa.enqueue_minimax_h3_job
+            except Exception as exc:
+                raise RuntimeError(f"FrameVision queue adapter is unavailable: {exc}")
+        qid = enqueue_minimax_h3_job(job)
+        if not qid:
+            raise RuntimeError("FrameVision queue did not accept the MiniMax job.")
+        return qid
 
     def _build_music_clip_tab(self):
         page = QWidget()
@@ -3729,14 +3114,9 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(0, 0, 0, 0)
         try:
             from minimax_music_clip import MiniMaxMusicClipWidget
-            self.music_clip_widget = MiniMaxMusicClipWidget(
-                page,
-                queue_adapter=self._enqueue_music_clip_job,
-                settings_provider=self._music_clip_generation_settings,
-            )
+            self.music_clip_widget = MiniMaxMusicClipWidget(page, queue_adapter=self._enqueue_music_clip_job)
             lay.addWidget(self.music_clip_widget, 1)
             self.music_clip_tab_index = self.tabs.addTab(page, "Music Clip Creator")
-            self.tabs.tabBar().setTabData(self.music_clip_tab_index, "music_clip_creator")
         except Exception as exc:
             self.music_clip_widget = None
             msg = QLabel(
@@ -3747,2252 +3127,33 @@ class MainWindow(QMainWindow):
             lay.addWidget(msg)
             lay.addStretch(1)
             self.music_clip_tab_index = self.tabs.addTab(page, "Music Clip Creator")
-            self.tabs.tabBar().setTabData(self.music_clip_tab_index, "music_clip_creator")
-
-    def _build_beatsync_tab(self):
-        """Mount the real BeatSyncFX editor, without launching its standalone window."""
-        page = QWidget(self)
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(4, 4, 4, 4)
-        self.beatsync_widget = None
-        try:
-            from BeatSyncFX.helpers.gui import MainWindow as BeatSyncWindow
-            editor = BeatSyncWindow()
-            self.beatsync_widget = editor
-            # Reparent the editor's content; never embed a second QMainWindow.
-            content = editor.takeCentralWidget()
-            content.setParent(page)
-            layout.addWidget(content, 1)
-            editor._embedded_content = content
-            # Rendering belongs exclusively to the host queue in embedded mode.
-            editor.export = self._queue_beatsync_render
-            # The host footer is the single render entry point in embedded mode.
-            editor.export_button.hide()
-            # Export/help contains a separate render action; replace its connection too.
-            for child in content.findChildren(QPushButton):
-                if child.text() == "Render MP4...":
-                    child.hide()
-            editor.cancel_button.hide()
-            editor.progress.hide()
-            # GrizzlyMax owns the FFmpeg binaries; do not require another installation.
-            editor.ffmpeg = str(ffmpeg_tool_path("ffmpeg.exe"))
-            editor.ffprobe = str(ffmpeg_tool_path("ffprobe.exe"))
-            # Keep the complete native BeatSyncFX preview, timeline controls,
-            # and interactive drawing canvas visible in the embedded editor.
-            # GrizzlyMax's global preview is hidden while this tab is active.
-            self.beatsync_page = page
-            self.beatsync_tab_index = self.tabs.addTab(page, "BeatSyncFX")
-            self.tabs.tabBar().setTabData(self.beatsync_tab_index, "beatsyncfx")
-        except Exception as exc:
-            warning = QLabel("BeatSyncFX could not be initialized:\n" + str(exc))
-            warning.setWordWrap(True)
-            layout.addWidget(warning)
-            self.beatsync_page = page
-            self.beatsync_tab_index = self.tabs.addTab(page, "BeatSyncFX")
-            self.tabs.tabBar().setTabData(self.beatsync_tab_index, "beatsyncfx")
-            self.append_log("BeatSyncFX initialization failed: " + repr(exc) + "\n")
-
-    def _load_finished_job_in_beatsync(self, job):
-        """Send a finished queue video to BeatSyncFX, preserving existing edits on request."""
-        video = Path(str(job.get("output") or ""))
-        if not video.is_file():
-            QMessageBox.warning(self, "BeatSyncFX", "The finished video is no longer on disk.")
-            return
-        editor = getattr(self, "beatsync_widget", None)
-        if editor is None:
-            QMessageBox.warning(self, "BeatSyncFX", "BeatSyncFX is not available in this installation.")
-            return
-        current = getattr(editor, "project", {}) or {}
-        # A previously loaded source/project may contain unsaved overlay edits.
-        # Do not treat the editor's initial empty default project as user work.
-        occupied = bool(current.get("video") or getattr(editor, "project_file", None))
-        if occupied:
-            prompt = QMessageBox(self)
-            prompt.setIcon(QMessageBox.Icon.Question)
-            prompt.setWindowTitle("Replace BeatSyncFX project?")
-            prompt.setText("BeatSyncFX already contains a video or project.")
-            prompt.setInformativeText("Save your current project before loading the selected queue video?")
-            save_btn = prompt.addButton("Save", QMessageBox.ButtonRole.AcceptRole)
-            discard_btn = prompt.addButton("Discard", QMessageBox.ButtonRole.DestructiveRole)
-            prompt.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
-            prompt.setDefaultButton(save_btn)
-            prompt.exec()
-            chosen = prompt.clickedButton()
-            if chosen is None or chosen == prompt.button(QMessageBox.StandardButton.Cancel):
-                return
-            if chosen == save_btn:
-                # The standalone save dialog returns None, so perform a checked
-                # save here; cancelling the file picker must abort the transfer.
-                from BeatSyncFX.helpers.core import save_project, save_effects_template
-                project_file = str(getattr(editor, "project_file", None) or "")
-                if not project_file:
-                    default = str(ROOT / "output" / (Path(str(current.get("video") or "beatsync_project")).stem + "_beatsync.json"))
-                    project_file, _ = QFileDialog.getSaveFileName(self, "Save current BeatSyncFX project", default, "BeatSyncFX project (*.json)")
-                    if not project_file:
-                        return
-                if not project_file.lower().endswith(".json"):
-                    project_file += ".json"
-                try:
-                    save_project(project_file, current)
-                    template = str(Path(project_file).with_name(Path(project_file).stem + "_effects_template.json"))
-                    save_effects_template(template, current)
-                except Exception as exc:
-                    QMessageBox.warning(self, "BeatSyncFX", "Could not save the current project:\n" + str(exc))
-                    return
-                editor.project_file = project_file
-            elif chosen != discard_btn:
-                return
-        # New video starts with a clean BeatSyncFX project, rather than
-        # inheriting lyrics, audio, timing, or effects from the old source.
-        from BeatSyncFX.helpers.core import new_project
-        editor.project = new_project()
-        editor.project_file = None
-        editor._refresh_controls()
-        if not editor._video_loaded(str(video.resolve())):
-            QMessageBox.warning(self, "BeatSyncFX", "Unable to load the selected finished video.")
-            return
-        self.tabs.setCurrentWidget(self.beatsync_page)
-        editor._grizzly_timeline_origin = None
-        editor.status.setText("Loaded finished GrizzlyMax result: " + video.name)
-
-    def _load_timeline_clip_in_beatsync(self, clip_id, video):
-        """Reuse the same Save/Discard/Cancel flow as the queue context menu."""
-        source = Path(str(video))
-        if not source.is_file():
-            QMessageBox.warning(self, "BeatSyncFX", "Timeline clip video is missing.")
-            return
-        # The editor transfer only succeeds when its project source matches.
-        self._load_finished_job_in_beatsync({"output": str(source)})
-        editor = getattr(self, "beatsync_widget", None)
-        if editor is not None and Path(str((editor.project or {}).get("video") or "")).resolve() == source.resolve():
-            timeline = getattr(self, "timeline_widget", None)
-            editor._grizzly_timeline_origin = {
-                "clip_id": str(clip_id),
-                "project_id": str(timeline.project.get("project_id") or ""),
-                "source": str(source.resolve()),
-            }
-
-    def _queue_beatsync_render(self):
-        editor = getattr(self, "beatsync_widget", None)
-        if editor is None:
-            QMessageBox.warning(self, "BeatSyncFX", "The editor has not loaded.")
-            return
-        source = str(editor.project.get("video") or "")
-        if not Path(source).is_file():
-            QMessageBox.warning(self, "BeatSyncFX", "Open a source video in BeatSyncFX first.")
-            return
-        ffmpeg = ffmpeg_tool_path("ffmpeg.exe")
-        if not ffmpeg.is_file():
-            self._ensure_ffmpeg_async()
-            QMessageBox.warning(self, "BeatSyncFX", "GrizzlyMax FFmpeg is not ready yet.")
-            return
-        origin = getattr(editor, "_grizzly_timeline_origin", None)
-        if origin and Path(str(origin.get("source") or "")).resolve() != Path(source).resolve():
-            origin = None
-        if origin:
-            # Short name; keep the source timeline location's clip identity in metadata.
-            default = str(ROOT / "output" / ("bsfx_" + str(origin["clip_id"])[:8] + "_" + uuid.uuid4().hex[:6] + ".mp4"))
-        else:
-            default = str(ROOT / "output" / (Path(source).stem[:65] + "_beatsyncfx.mp4"))
-        output, _ = QFileDialog.getSaveFileName(self, "Queue BeatSyncFX render", default, "MP4 video (*.mp4)")
-        if not output:
-            return
-        if not output.lower().endswith(".mp4"):
-            output += ".mp4"
-        if Path(output).resolve() == Path(source).resolve():
-            QMessageBox.warning(self, "BeatSyncFX", "Source and output cannot be the same file.")
-            return
-        if any(j.get("state") in ("pending", "running") and
-               Path(str(j.get("output") or "")).resolve() == Path(output).resolve()
-               for j in self.queue_jobs):
-            QMessageBox.warning(self, "BeatSyncFX", "Another queued job already uses this output filename.")
-            return
-        # Snapshot avoids changing an already queued job when the project is edited.
-        import copy as _copy
-        snapshot = _copy.deepcopy(editor.project)
-        job_id = uuid.uuid4().hex
-        snapshot_path = ROOT / "jobs" / "beatsyncfx" / (job_id + ".json")
-        snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-        snapshot_path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
-        python_exe = str(PYTHON)
-        if not Path(python_exe).is_file():
-            QMessageBox.warning(self, "BeatSyncFX", "GrizzlyMax Python environment has not been installed.")
-            snapshot_path.unlink(missing_ok=True)
-            return
-        job = {
-            "id": job_id, "job_number": self._take_next_job_number(),
-            "job_type": "beatsyncfx", "state": "pending", "created_at": time.time(),
-            "started_at": None, "finished_at": None, "elapsed": 0,
-            "mode": -1, "mode_name": "BeatSyncFX render", "model_label": "BeatSyncFX render",
-            "output": output, "seed": "—", "resolution": f"{snapshot.get('width')} × {snapshot.get('height')}",
-            "frames": None, "steps": None, "prompt": "Effects: " + Path(source).name,
-            "args": ["-m", "BeatSyncFX.helpers.queue_render", str(snapshot_path), str(ffmpeg), output],
-            "queue_program": python_exe, "progress": None, "phase": "Waiting to render",
-            "error": "", "settings": {}, "log_tail": "", "beatsync_snapshot": str(snapshot_path),
-            "continue_last_result": False, "manual_continue_video": "", "glue_results": False,
-            **({"timeline_clip_id": origin["clip_id"], "timeline_project_id": origin["project_id"],
-                "beatsync_source": origin["source"]} if origin else {}),
-        }
-        self.queue_jobs.append(job)
-        self._save_queue_state()
-        self._refresh_queue_views()
-        self.status.setText("BeatSyncFX render added to queue")
-        self.append_log("BeatSyncFX queued: " + output + "\n")
-        self._start_next_pending()
-
-    def _build_timeline_tab(self):
-        # The timeline owns its project/chunk/CUT model in minimax_timeline.py.
-        # It only calls back into this window at the final queue boundary so the
-        # existing, proven MiniMax generation/continuation backend stays the one
-        # source of truth.
-        self.timeline_widget = TimelineTab(
-            self,
-            settings_provider=self.settings_dict,
-            queue_timeline_callback=self._queue_timeline_jobs,
-            queue_vsr_callback=self._enqueue_timeline_vsr,
-            assemble_timeline_callback=self._assemble_timeline_project,
-            preview_result_callback=self._preview_timeline_result,
-            open_output_callback=self._open_timeline_output_folder,
-            frame_values=[n for n in EXPERIMENTAL_FRAME_PRESETS if n >= 90],
-        )
-        self.timeline_widget.load_beatsync_callback = self._load_timeline_clip_in_beatsync
-        self.timeline_tab_index = self.tabs.addTab(self.timeline_widget, "Timeline")
-        self.tabs.tabBar().setTabData(self.timeline_tab_index, "timeline")
-
-    def _extract_timeline_first_frame(self, video_path, clip_id, trim_in_seconds=0.0):
-        video = Path(str(video_path or ""))
-        if not video.is_file():
-            return ""
-        if not ffmpeg_tools_ready():
-            self._ensure_ffmpeg_async()
-            QMessageBox.information(
-                self,
-                "Timeline bridge",
-                "FFmpeg is not ready yet. FrameVision has started preparing it; try Generate Selected again when setup finishes.",
-            )
-            return ""
-        bridge_dir = ROOT / "jobs" / "timeline_bridge_frames"
-        bridge_dir.mkdir(parents=True, exist_ok=True)
-        out = bridge_dir / f"{str(clip_id or uuid.uuid4().hex)}_next_first.png"
-        try:
-            if out.is_file():
-                out.unlink()
-        except Exception:
-            pass
-        try:
-            trim_in = max(0.0, float(trim_in_seconds or 0.0))
-        except Exception:
-            trim_in = 0.0
-        cmd = [
-            str(ffmpeg_tool_path("ffmpeg.exe")), "-y", "-nostdin", "-loglevel", "error",
-            "-i", str(video),
-        ]
-        # When the destination clip is trimmed, its visible start is no longer
-        # source frame 0. Seek to the effective trim-in so bridge replacements
-        # target the same first visible frame the timeline/assembler uses.
-        if trim_in > 0.0005:
-            cmd += ["-ss", f"{trim_in:.6f}"]
-        cmd += ["-map", "0:v:0", "-frames:v", "1", str(out)]
-        try:
-            # This runs on the GUI thread because the queue bridge needs the frame
-            # path before it can construct the job. Bound it so a damaged/odd video
-            # cannot freeze the application indefinitely.
-            cp = subprocess.run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except subprocess.TimeoutExpired:
-            QMessageBox.critical(self, "Timeline bridge", "Timed out while extracting the next clip's first frame. The regeneration was not queued.")
-            return ""
-        except Exception as exc:
-            QMessageBox.critical(self, "Timeline bridge", f"Could not extract the next clip's first frame:\n{exc}")
-            return ""
-        if cp.returncode != 0 or not out.is_file():
-            detail = (cp.stderr or cp.stdout or "FFmpeg frame extraction failed.").strip().splitlines()
-            QMessageBox.critical(self, "Timeline bridge", detail[-1] if detail else "FFmpeg frame extraction failed.")
-            return ""
-        return str(out)
-
-    def _relay_config_path(self):
-        return ROOT / "presets" / "setsave" / "relayvsr.json"
-
-    def _relay_config(self):
-        try:
-            data = json.loads(self._relay_config_path().read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
-
-    def _relay_config_valid(self):
-        command = self._relay_config().get("command", [])
-        ok = (isinstance(command, list) and len(command) >= 2
-              and all(isinstance(x, str) and x for x in command)
-              and all(any(token in x for x in command) for token in ("{input}", "{output}", "{scale}")))
-        return ok
-
-    def _relay_runner_error(self):
-        runner = ROOT / "runtime" / "relayvsr" / "runner.py"
-        try:
-            source = runner.read_text(encoding="utf-8-sig")
-            if not source.strip():
-                return f"RelayVSR runner is empty: {runner}. Restore runner.py from the GrizzlyMax application files."
-            code = compile(source, str(runner), "exec")
-            if "main" not in code.co_names:
-                return f"RelayVSR runner is incomplete: {runner}. Restore runner.py from the GrizzlyMax application files."
-        except (OSError, UnicodeError, SyntaxError) as exc:
-            return f"RelayVSR runner is missing or invalid: {runner} ({exc}). Restore runner.py from the GrizzlyMax application files."
-        return ""
-
-    def _relay_install_status(self):
-        py = ROOT / "environments" / "relayvsr" / "Scripts" / "python.exe"
-        inference = ROOT / "models" / "relayvsr" / "native" / "native_comfy" / "comfy" / "ldm" / "wan" / "model_vsr.py"
-        model_root = ROOT / "models" / "relayvsr" / "native"
-        models = []
-        for scale, wan, flash in ((4, "relayvsr_x4_int8_convrot.safetensors", "relayvsr_flash_vae_x4_fp32.safetensors"),):
-            if all(path.is_file() and path.stat().st_size > 50_000_000 for path in
-                   (model_root / "diffusion_models" / wan, model_root / "vae" / flash)):
-                models.append(f"x{scale} INT8")
-        ready = py.is_file() and inference.is_file() and bool(models)
-        return ready
-
-    def _relay_install(self, parent=None):
-        script = ROOT / "presets" / "extra_env" / "relayvsr_installer.py"
-        self._run_vsr_maintenance(parent, "Repair RelayVSR (X4 INT8)",
-                                  PYTHON if PYTHON.is_file() else Path(sys.executable),
-                                  script, ["--models", "4"], "relayvsr_install.log")
-
-    def _relay_verify(self, parent=None):
-        parent = parent or self
-        runner_error = self._relay_runner_error()
-        if runner_error:
-            QMessageBox.warning(parent, "RelayVSR", runner_error)
-            return
-        if not self._relay_config_valid():
-            QMessageBox.warning(parent, "RelayVSR", "RelayVSR runner configuration is missing or invalid. Use Repair RelayVSR first.")
-            return
-        if not self._relay_install_status():
-            QMessageBox.warning(parent, "RelayVSR", "Environment, backend or X4 INT8 model files are missing. Install or repair RelayVSR in Validate install first.")
-            return
-        py = ROOT / "environments" / "relayvsr" / "Scripts" / "python.exe"
-        self._run_vsr_maintenance(parent, "Verify RelayVSR", py,
-                                  ROOT / "runtime" / "relayvsr" / "native_inference.py",
-                                  ["--verify-imports"], "relayvsr_verify.log", timeout_ms=120000)
-
-    def _vsr_config_path(self):
-        return ROOT / "presets" / "setsave" / "maxine_vsr.json"
-
-    def _vsr_strength(self):
-        try:
-            data = json.loads(self._vsr_config_path().read_text(encoding="utf-8"))
-            value = float(data.get("strength", 0.75))
-            return value if value in (0.5, 0.75, 1.0) else 0.75
-        except Exception:
-            return 0.75
-
-    def _vsr_unblur_enabled(self):
-        try:
-            data = json.loads(self._vsr_config_path().read_text(encoding="utf-8"))
-            return data.get("unblur_enabled", False) is True
-        except (OSError, ValueError, TypeError):
-            return False
-
-    def _save_vsr_unblur(self, checked):
-        path = self._vsr_config_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                data = {}
-        except (OSError, ValueError, TypeError):
-            data = {}
-        data["unblur_enabled"] = bool(checked)
-        temp = path.with_suffix(".json.tmp")
-        temp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        temp.replace(path)
-
-    def _save_vsr_strength(self):
-        path = self._vsr_config_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict): data = {}
-        except Exception:
-            data = {}
-        data["strength"] = float(self.vsr_strength_combo.currentData())
-        temp = path.with_suffix(".json.tmp")
-        temp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        temp.replace(path)
-
-    def _vsr_install_status(self):
-        env = ROOT / "environments" / "maxine_vfx" / "Scripts" / "python.exe"
-        sample = ROOT / "models" / "nvidia_vsr" / "nvidia-vfx-python-samples" / "video_super_resolution.py"
-        ready = env.is_file() and sample.is_file()
-        return ready
-
-    def _vsr_install(self, parent=None):
-        self._run_vsr_maintenance(parent, "Repair NVIDIA VSR",
-                                  PYTHON if PYTHON.is_file() else Path(sys.executable),
-                                  ROOT / "presets" / "extra_env" / "nvidia_vsr_installer.py",
-                                  [], "nvidia_vsr_install.log")
-
-    def _run_vsr_maintenance(self, parent, title, python, script, args, log_name, timeout_ms=0):
-        """Run explicit repair/verification from preflight, not the Settings tab."""
-        parent = parent or self
-        if not python.is_file() or not script.is_file():
-            QMessageBox.warning(parent, title, f"Missing maintenance component:\n{python if not python.is_file() else script}")
-            return
-
-        class MaintenanceDialog(QDialog):
-            running = True
-
-            def reject(self):
-                if not self.running:
-                    super().reject()
-
-            def closeEvent(self, event):
-                if self.running:
-                    event.ignore()
-                else:
-                    super().closeEvent(event)
-
-        dialog = MaintenanceDialog(parent)
-        dialog.setWindowTitle(title)
-        dialog.resize(620, 380)
-        layout = QVBoxLayout(dialog)
-        progress = QProgressBar(dialog)
-        progress.setRange(0, 0)
-        layout.addWidget(progress)
-        details = QPlainTextEdit(dialog)
-        details.setReadOnly(True)
-        details.setMaximumBlockCount(600)
-        layout.addWidget(details)
-        log_path = ROOT / "logs" / log_name
-        note = QLabel(f"Log: logs/{log_name}")
-        note.setWordWrap(True)
-        layout.addWidget(note)
-        close = QPushButton("Close", dialog)
-        close.setEnabled(False)
-        close.clicked.connect(dialog.accept)
-        layout.addWidget(close)
-        proc = QProcess(dialog)
-        proc.setWorkingDirectory(str(ROOT))
-        proc.setProgram(str(python))
-        proc.setArguments(["-u", str(script), *args])
-        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        timer = QTimer(dialog)
-        timer.setSingleShot(True)
-        timed_out = False
-        finished = False
-        stage_buffer = ""
-
-        def read_output():
-            nonlocal stage_buffer
-            txt = bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace")
-            if not txt:
-                return
-            details.moveCursor(QTextCursor.MoveOperation.End)
-            details.insertPlainText(txt)
-            details.ensureCursorVisible()
-            self.append_log(f"[{title}] " + txt)
-            try:
-                log_path.parent.mkdir(parents=True, exist_ok=True)
-                with log_path.open("a", encoding="utf-8") as file:
-                    file.write(txt)
-            except OSError as exc:
-                note.setText(f"Cannot write maintenance log: {exc}")
-            matches = re.findall(r"STAGE (\d+)/5", stage_buffer + txt)
-            stage_buffer = (stage_buffer + txt)[-30:]
-            if matches:
-                progress.setRange(0, 5)
-                progress.setValue(max(0, min(5, int(matches[-1]) - 1)))
-
-        def complete(code, status=None):
-            nonlocal finished
-            if finished:
-                return
-            finished = True
-            timer.stop()
-            read_output()
-            ok = code == 0 and not timed_out and status == QProcess.ExitStatus.NormalExit
-            progress.setRange(0, 5)
-            progress.setValue(5 if ok else 0)
-            result = "Completed successfully." if ok else ("Verification timed out." if timed_out else f"Failed (exit code {code}).")
-            details.appendPlainText("\n" + result)
-            note.setText(result + f" See logs/{log_name}. Recheck installation after a repair.")
-            dialog.running = False
-            close.setEnabled(True)
-
-        def on_error(error):
-            if error == QProcess.ProcessError.FailedToStart:
-                details.appendPlainText(proc.errorString())
-                complete(-1)
-
-        def on_timeout():
-            nonlocal timed_out
-            timed_out = True
-            proc.kill()
-
-        proc.readyReadStandardOutput.connect(read_output)
-        proc.finished.connect(complete)
-        proc.errorOccurred.connect(on_error)
-        timer.timeout.connect(on_timeout)
-        def start():
-            proc.start()
-            if timeout_ms and not finished:
-                timer.start(timeout_ms)
-        QTimer.singleShot(0, start)
-        dialog.exec()
-        dialog.deleteLater()
-
-    def _run_preflight_vsr_action(self, dialog, action):
-        # Avoid launching another installer while preflight owns a live process.
-        if any(p.state() != QProcess.ProcessState.NotRunning for p in dialog.findChildren(QProcess)):
-            QMessageBox.information(dialog, "VSR maintenance", "Finish the current installation action first.")
-            return
-        action(dialog)
-
-    def _queue_vsr_finished_job(self, source_job, scale, engine="nvidia_vsr"):
-        source = Path(str(source_job.get("output") or ""))
-        if not source.is_file():
-            QMessageBox.warning(self, "NVIDIA VSR", "The finished video is missing.")
-            return False
-        ffprobe = ROOT / "presets" / "bin" / "ffprobe.exe"
-        try:
-            result = subprocess.run([str(ffprobe), "-v", "error", "-select_streams", "v:0",
-                                     "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", str(source)],
-                                    capture_output=True, text=True, timeout=12, check=True)
-            width, height = map(int, result.stdout.strip().splitlines()[0].split("x"))
-        except Exception as exc:
-            QMessageBox.warning(self, "NVIDIA VSR", f"Could not determine source resolution: {exc}")
-            return False
-        return self._enqueue_timeline_vsr({"source": str(source), "scale": scale,
-                                            "width": width, "height": height, "engine": engine})
-
-    def _enqueue_timeline_vsr(self, spec):
-        source = Path(str(spec.get("source") or ""))
-        scale = int(spec.get("scale") or 0)
-        engine = str(spec.get("engine") or "nvidia_vsr")
-        if engine not in ("nvidia_vsr", "relayvsr"):
-            return False
-        allowed = (1, 2, 3, 4) if engine == "relayvsr" else (1, 2, 3)
-        if scale not in allowed or (not source.is_file() and not spec.get("vsr_after_job_id")):
-            return False
-        if engine == "relayvsr":
-            runner_error = self._relay_runner_error()
-            if runner_error:
-                self._generation_notice("warning", "RelayVSR", runner_error)
-                return False
-            if not self._relay_install_status():
-                self._generation_notice("information", "RelayVSR", "The X4 INT8 model and Flash VAE are required for X1, X2, X3 and X4 outputs. Open Validate install to install or repair RelayVSR.")
-                return False
-            if not self._relay_config_valid():
-                self._generation_notice("information", "RelayVSR", "RelayVSR runner configuration is missing or invalid. Open Validate install to repair RelayVSR.")
-                return False
-        elif not self._vsr_install_status():
-            self._generation_notice("information", "NVIDIA VSR", "Open Validate install to install NVIDIA VSR before upscaling clips.")
-            return False
-        ffmpeg = ROOT / "presets" / "bin" / "ffmpeg.exe"
-        ffprobe = ROOT / "presets" / "bin" / "ffprobe.exe"
-        if not ffmpeg.is_file() or not ffprobe.is_file():
-            self._generation_notice("warning", "NVIDIA VSR", "FFmpeg and FFprobe must be installed in presets/bin.")
-            return False
-        runner = ROOT / "runtime" / engine / "runner.py"
-        if not runner.is_file(): return False
-        out_dir = ROOT / "output" / engine
-        out_dir.mkdir(parents=True, exist_ok=True)
-        job_id = uuid.uuid4().hex
-        outfile = out_dir / f"{source.stem}_vsr_x{scale}_{job_id[:8]}.mp4"
-        strength = self._vsr_strength()
-        w, h = int(spec["width"]), int(spec["height"])
-        unblur = self._vsr_unblur_enabled()
-        args = [str(runner), "--input", str(source), "--output", str(outfile),
-                "--scale", str(scale), "--ffmpeg", str(ffmpeg), "--ffprobe", str(ffprobe)]
-        if engine == "relayvsr":
-            args += ["--config", str(self._relay_config_path())]
-        else:
-            args += ["--quality", "ULTRA", "--strength", str(strength)]
-            if unblur:
-                args += ["--cleanup", "DEBLUR_ULTRA", "--cleanup-strength", "0.5"]
-        job = {"id": job_id, "job_number": self._take_next_job_number(), "job_type": engine,
-               "state": "pending", "created_at": time.time(), "started_at": None, "finished_at": None,
-               "elapsed": 0, "mode": -1, "mode_name": "RelayVSR" if engine == "relayvsr" else "NVIDIA VSR",
-               "model_label": "RelayVSR" if engine == "relayvsr" else "NVIDIA VSR",
-               "output": str(outfile), "seed": "—", "actual_seed": None,
-               "resolution": f"{w * scale}×{h * scale}", "frames": None, "steps": None,
-               "prompt": f"{'RelayVSR' if engine == 'relayvsr' else 'NVIDIA VSR'} x{scale}: {source.name}", "args": args,
-               "queue_program": str(PYTHON if PYTHON.is_file() else sys.executable),
-               "progress": None, "phase": "Waiting", "error": "", "cancel_reason": "", "settings": {},
-               "log_tail": "", "continue_last_result": False, "manual_continue_video": "",
-               "vsr_source": str(source), "vsr_scale": scale, "vsr_strength": strength,
-               "vsr_unblur": unblur,
-               "vsr_after_job_id": spec.get("vsr_after_job_id"),
-               "timeline_clip_id": spec.get("timeline_clip_id"),
-               "timeline_project_id": spec.get("timeline_project_id")}
-        self.queue_jobs.append(job)
-        self._save_queue_state()
-        self._refresh_queue_views()
-        self.append_log(f"[{engine}] Queued {source.name} → {outfile.name} at x{scale}\n")
-        self._start_next_pending()
-        return True
-
-    def _queue_timeline_jobs(self, specs):
-        """Translate timeline generation chunks into normal standalone queue jobs.
-
-        The timeline deliberately does not own a second H3 runner.  Each clip is
-        converted back into the same Generation-tab settings that ``generate``
-        already knows how to validate and queue.  Continue clips therefore use
-        the exact existing Continue Last Result dependency path.
-        """
-        if not isinstance(specs, list) or not specs:
-            QMessageBox.warning(self, "Timeline", "The timeline has no clips to generate.")
-            return False
-
-        original = copy.deepcopy(self.settings_dict())
-        created = []
-        queued_timeline_jobs = {}
-        # A selected subset can originate from arbitrary selection order. Always
-        # enqueue in Timeline order so a continuation finds its own predecessor.
-        specs = sorted(specs, key=lambda item: int(item.get("timeline_index", 0) or 0))
-        try:
-            for pos, spec in enumerate(specs):
-                clip_id = str(spec.get("id") or "")
-                clip_name = str(spec.get("name") or f"Clip {pos + 1}")
-                generation_mode = str(spec.get("generation_mode") or "new")
-                if generation_mode in {"source", "loaded"}:
-                    # Loaded media clips are existing timeline video, not H3 jobs.
-                    # Keep them on the timeline and let neighboring generated clips
-                    # use their exact file as a continuation/anchor source when needed.
-                    source_video = str(spec.get("start_source_video") or spec.get("output") or "")
-                    if not source_video or not Path(source_video).is_file():
-                        QMessageBox.warning(self, "Timeline", f"{clip_name} is a loaded video clip, but its video file is missing.")
-                        return False
-                    continue
-                settings = copy.deepcopy(spec.get("settings") or original)
-                frames = int(spec.get("frames") or settings.get("frames") or 243)
-                settings["frames"] = frames
-                settings["experimental_long_duration"] = frames > NORMAL_FRAME_MAX
-                settings["prompt"] = str(spec.get("compiled_prompt") or "").strip()
-                settings["seed"] = int((spec.get("settings") or {}).get("seed", settings.get("seed", -1)))
-                settings["steps"] = int((spec.get("settings") or {}).get("steps", settings.get("steps", 15)))
-                settings["scheduler"] = str((spec.get("settings") or {}).get("scheduler", settings.get("scheduler", "beta")))
-
-                # Timeline clips must never inherit the standalone Generation-tab
-                # "Glue results" flag.  The timeline owns final assembly itself;
-                # carrying Glue into a timeline job makes generate() demand a manual
-                # Continue-video/Continue-last source before the timeline bridge has
-                # established its dependency chain.  Force it off for every timeline
-                # job, including HQ restart and projects saved with an older setting.
-                settings["glue_results"] = False
-
-                # HQ restart is deliberately a narrow override: keep the complete
-                # per-clip Timeline/Generation settings snapshot and replace only
-                # the output resolution/orientation selected by the HQ popup.
-                hq_override = spec.get("timeline_hq_override")
-                if isinstance(hq_override, dict):
-                    hq_aspect = str(hq_override.get("aspect") or "").strip()
-                    if hq_aspect in {"16:9", "9:16", "1:1", "21:9"}:
-                        settings["aspect"] = hq_aspect
-                    hq_resolution = str(hq_override.get("resolution") or "").strip()
-                    if hq_resolution in RESOLUTION_PRESETS:
-                        settings["resolution"] = hq_resolution
-                    hq_wide = str(hq_override.get("widescreen_quality") or "").strip()
-                    if hq_wide in WIDESCREEN_21_9_PRESETS:
-                        settings["widescreen_quality"] = hq_wide
-
-                # Generation-tab automatic NVIDIA VSR is a separate queue task,
-                # not part of an H3 clip. Inheriting this checkbox made generate()
-                # queue H3 + VSR, while Timeline wrongly captured queue_jobs[-1]
-                # (the VSR job) as the H3 result, corrupting chain dependencies.
-                # The dedicated Timeline upscaler remains available separately.
-                settings["generation_vsr_enabled"] = False
-
-                # Timeline jobs rebuild/clear their Ref2VA audio inputs per clip.
-                # Never inherit the Generation-tab "Use Audio 1 as exact source / output"
-                # switch here: when a timeline clip has no standalone Audio 1, the stale
-                # lock makes generate() abort with "Source audio required" even though
-                # the reference preset itself no longer contains a voice sample. Voice
-                # samples attached to Timeline subjects are normal Ref2VA references,
-                # not exact-source/output tracks.
-                settings["lock_source_audio"] = False
-
-                # Timeline reference images are per-clip Ref2VA inputs.  They are
-                # deliberately separate from the Generation tab's global refs.
-                timeline_ref_entries = [
-                    item for item in (spec.get("timeline_reference_images") or spec.get("reference_images") or [])
-                    if isinstance(item, dict) and str(item.get("path") or "").strip()
-                ]
-                timeline_refs = [str(item.get("path") or "") for item in timeline_ref_entries]
-
-                # A preset voice sample is speaker-identity conditioning, not a clip
-                # soundtrack. Ref2VA can otherwise replay the sample verbatim and
-                # even collapse generation duration to the sample length when the
-                # referenced subject has no dialogue in this clip. Only forward a
-                # subject voice sample when that subject is explicitly scripted to
-                # speak in the authored prompt.
-                def _subject_has_scripted_dialogue(prompt_text: str, subject_no: int) -> bool:
-                    text = str(prompt_text or "")
-                    token = rf"<\s*Subject\s+{int(subject_no)}\s*>"
-                    speech = (
-                        r"(?:says?|speaks?|asks?|answers?|replies?|responds?|shouts?|yells?|"
-                        r"whispers?|murmurs?|mumbles?|calls?|screams?|announces?|tells?|sings?)"
-                    )
-                    patterns = (
-                        rf"{token}\s*(?:{speech})\b",
-                        rf"{token}\s*[:\-]\s*[\"'‘’“”]",
-                        rf"{token}[^\n]{{0,90}}\b(?:{speech})\b",
-                    )
-                    return any(re.search(pattern, text, flags=re.IGNORECASE) for pattern in patterns)
-
-                timeline_voice_refs = []
-                timeline_voice_subjects = []
-                timeline_prompt = str(spec.get("compiled_prompt") or settings.get("prompt") or "")
-                for subject_no, item in enumerate(timeline_ref_entries, 1):
-                    voice = str(item.get("voice_sample") or "").strip()
-                    if voice and _subject_has_scripted_dialogue(timeline_prompt, subject_no):
-                        timeline_voice_refs.append(voice)
-                        timeline_voice_subjects.append(subject_no)
-                use_timeline_refs = bool(spec.get("use_reference_images", False))
-                if use_timeline_refs:
-                    for subject_no, item in enumerate(timeline_ref_entries, 1):
-                        voice = str(item.get("voice_sample") or "").strip()
-                        if voice:
-                            included = subject_no in timeline_voice_subjects
-                            self.append_log(f"[TIMELINE VOICE] {clip_name} Subject {subject_no}: {'FORWARDED' if included else 'SKIPPED (no recognized dialogue)'}: {voice}\n")
-                if use_timeline_refs:
-                    if not timeline_refs:
-                        QMessageBox.warning(self, "Timeline Ref2VA", f"{clip_name} has reference mode enabled but no reference images.")
-                        return False
-                    if len(timeline_refs) > 9:
-                        QMessageBox.warning(self, "Timeline Ref2VA", f"{clip_name} has more than 9 reference images.")
-                        return False
-                    missing_ref = next((x for x in timeline_refs if not Path(x).is_file()), "")
-                    if missing_ref:
-                        QMessageBox.warning(self, "Timeline Ref2VA", f"{clip_name} cannot find reference image:\n{missing_ref}")
-                        return False
-                    if len(timeline_voice_refs) > 3:
-                        QMessageBox.warning(self, "Timeline Ref2VA", f"{clip_name} has more than 3 voice samples. MiniMax H3 supports at most 3 standalone audio references.")
-                        return False
-                    missing_voice = next((x for x in timeline_voice_refs if not Path(x).is_file()), "")
-                    if missing_voice:
-                        QMessageBox.warning(self, "Timeline Ref2VA", f"{clip_name} cannot find voice sample:\n{missing_voice}")
-                        return False
-                    if str(spec.get("generation_mode") or "new") == "continue":
-                        QMessageBox.warning(self, "Timeline Ref2VA", f"{clip_name} uses reference images and cannot continue from the previous block.")
-                        return False
-                    settings["mode"] = 2  # Ref2VA; hybrid routing is handled by the existing generator when enabled.
-                    settings["ref_images"] = timeline_refs
-                    settings["ref_videos"] = []
-                    settings["ref_audios"] = timeline_voice_refs
-                    settings["ref_audio_subjects"] = timeline_voice_subjects
-                    settings["first"] = ""
-                    settings["last"] = ""
-                    settings["continue_video"] = ""
-                    settings["continue_last_result"] = False
-                    settings["continue_audio_memory"] = False
-                    settings["latent_continuation"] = False
-                    settings["glue_results"] = False
-                else:
-                    settings["ref_images"] = []
-                    settings["ref_videos"] = []
-                    settings["ref_audios"] = []
-                    settings["ref_audio_subjects"] = []
-
-                is_continue = str(spec.get("generation_mode") or "new") == "continue"
-                single_regen = bool(spec.get("timeline_single_regeneration", False))
-                edit_mode = str(spec.get("edit_mode") or "") if single_regen else ""
-                if single_regen and edit_mode in {"anchor_next", "standalone"}:
-                    # These replacement modes explicitly break the dependency on
-                    # the previous timeline block. Do not let captured continuation
-                    # helpers silently reintroduce that dependency.
-                    settings["continue_last_result"] = False
-                    settings["glue_results"] = False
-                    settings["continue_audio_memory"] = False
-                    settings["latent_continuation"] = False
-                if is_continue:
-                    timeline_index = int(spec.get("timeline_index", pos) or 0)
-                    if timeline_index == 0:
-                        QMessageBox.warning(self, "Timeline", "The first timeline clip cannot Continue Previous Clip.")
-                        return False
-                    settings["mode"] = 1  # FL2VA
-                    settings["first"] = ""
-
-                    # Timeline continuation can use either the previous native H3
-                    # latent history or decoded source-video frame history. Preserve
-                    # the old Timeline behavior for projects that predate the toggle:
-                    # a missing setting defaults to latent continuation ON. If the
-                    # user explicitly turns it OFF, generate.py follows the decoded
-                    # frame-memory continuation path instead.
-                    settings["latent_continuation"] = bool(settings.get("latent_continuation", False))
-
-                    if single_regen:
-                        # A middle-clip replacement must continue from the exact
-                        # preserved previous timeline result, not whichever queue
-                        # job happens to be newest globally.
-                        prev_output = str(spec.get("timeline_previous_output") or "")
-                        if not prev_output or not Path(prev_output).is_file():
-                            QMessageBox.warning(self, "Timeline", f"{clip_name} has no valid finished previous timeline result to continue from.")
-                            return False
-                        settings["continue_last_result"] = False
-                        settings["continue_video"] = prev_output
-                        # Latent continuation follows this clip's Timeline setting.
-                        # Audio memory remains independent from the visual continuation
-                        # path and can be enabled or disabled separately.
-                    else:
-                        # Batch position is NOT timeline position.  When generating
-                        # only missing/selected/later clips, the first queued job can
-                        # be Clip 3, Clip 8, etc.  In that case continue explicitly
-                        # from the already-rendered predecessor instead of treating
-                        # this job as "the first timeline item".
-                        prev_output = str(spec.get("timeline_previous_output") or "")
-                        prev_exists = bool(prev_output and Path(prev_output).is_file())
-                        previous_timeline_index = timeline_index - 1
-                        batch_timeline_indices = {
-                            int(x.get("timeline_index", n) or 0)
-                            for n, x in enumerate(specs)
-                            if str(x.get("generation_mode") or "new") not in {"source", "loaded"}
-                        }
-                        predecessor_is_in_this_batch = previous_timeline_index in batch_timeline_indices
-
-                        if predecessor_is_in_this_batch and previous_timeline_index in queued_timeline_jobs:
-                            # Pin to this Timeline's *actual* H3 predecessor, not the
-                            # most recently queued global job (which can be VSR,
-                            # another project, or a utility task).
-                            settings["continue_last_result"] = True
-                            settings["continue_video"] = ""
-                        elif prev_exists:
-                            # Partial batch: predecessor already exists on disk.
-                            # Pin continuation to that exact timeline result instead
-                            # of whichever unrelated queue job happens to be newest.
-                            settings["continue_last_result"] = False
-                            settings["continue_video"] = prev_output
-                        else:
-                            # _generation_specs_for_indices normally converts this
-                            # case to a detached "new" spec before we get here.
-                            # Keep this final fallback permissive rather than aborting
-                            # a whole batch because an old project still says Continue.
-                            settings["mode"] = 0
-                            settings["continue_last_result"] = False
-                            settings["continue_video"] = ""
-                            settings["latent_continuation"] = False
-                    settings["last"] = ""
-                else:
-                    # A standalone Timeline block is T2VA unless the explicit
-                    # next-first-frame bridge below selects FL2VA. Per-clip older
-                    # settings may carry mode=1 from a previous Continue run.
-                    if not use_timeline_refs:
-                        settings["mode"] = 0
-                    # Start a fresh dependency chain. A captured manual source
-                    # remains valid, but it must never silently target the last
-                    # queue result from an earlier timeline chain.
-                    settings["continue_last_result"] = False
-                    if bool(spec.get("timeline_single_regeneration", False)) and str(spec.get("edit_mode") or "") == "anchor_next":
-                        if use_timeline_refs:
-                            QMessageBox.warning(
-                                self, "Timeline Ref2VA",
-                                f"{clip_name} uses Ref2VA references. The current H3 runner cannot combine Ref2VA with a fixed FL2VA next-frame anchor in one replacement job. Choose Standalone clip for this referenced replacement."
-                            )
-                            return False
-                        # Edit mode: do not use the previous timeline block, but
-                        # still constrain the replacement to land on the next
-                        # block's first frame. H3's last-frame boundary lives in
-                        # FL2VA, so use that path without a continuation video.
-                        settings["mode"] = 1
-                        settings["continue_video"] = ""
-                        settings["continue_last_result"] = False
-
-                if bool(spec.get("match_next_first_frame", False)):
-                    self.status.setText(f"Timeline: preparing bridge for {clip_name}…")
-                    self.append_log(f"[TIMELINE] Preparing bridge destination frame for {clip_name}.\n")
-                    QApplication.processEvents()
-                    if not single_regen:
-                        QMessageBox.warning(
-                            self, "Timeline bridge",
-                            f"{clip_name} is set to use the next video's first frame. Use Generate Selected for bridge replacement mode."
-                        )
-                        return False
-                    next_output = str(spec.get("timeline_next_output") or "")
-                    if not next_output or not Path(next_output).is_file():
-                        QMessageBox.warning(self, "Timeline bridge", f"{clip_name} has no valid next timeline result to use as its end anchor.")
-                        return False
-                    anchor = self._extract_timeline_first_frame(
-                        next_output,
-                        clip_id,
-                        spec.get("timeline_next_trim_in") or 0.0,
-                    )
-                    if not anchor:
-                        return False
-                    settings["last"] = anchor
-                    self.append_log(f"[TIMELINE] Bridge destination frame ready: {anchor}\n")
-
-                # Keep long timeline outputs readable without replacing a user's
-                # chosen output directory. Existing make_output_path() still
-                # guarantees uniqueness when names collide.
-                timeline_number = int(spec.get("timeline_index", pos) or 0) + 1
-                safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", clip_name).strip("_") or f"clip_{timeline_number:03d}"
-                settings["output_name"] = f"timeline_{timeline_number:03d}_{safe_name}.mp4"
-                project_folder = str(
-                    getattr(self.timeline_widget, "project", {}).get("project_folder") or ""
-                ).strip()
-                if project_folder:
-                    # Keep HQ replacement renders separate from low-resolution/test
-                    # media. This changes only where the new MP4 is written; the
-                    # Timeline block and all of its edit metadata remain the same.
-                    if isinstance(hq_override, dict) and hq_override:
-                        hq_folder = Path(project_folder) / "hq_restart"
-                        hq_folder.mkdir(parents=True, exist_ok=True)
-                        settings["output_folder"] = str(hq_folder)
-                    else:
-                        settings["output_folder"] = project_folder
-
-                # Expose meaningful differences from the successful main GUI
-                # chain. Timeline intentionally keeps per-clip snapshots unless
-                # the user presses "Use current Generation settings".
-                parity_keys = (
-                    "fl2va_model", "use_hybrid_model", "hybrid_model", "video_vae_model",
-                    "loras", "cfg", "shift", "audio_shift", "sampler", "scheduler",
-                    "steps", "resolution", "aspect", "continue_context_frames",
-                    "continue_audio_memory", "latent_continuation", "combine_frames_latent",
-                )
-                snapshot_differences = [k for k in parity_keys
-                                        if k in settings and k in original and settings[k] != original[k]]
-                if snapshot_differences:
-                    self.append_log(
-                        f"[TIMELINE H3 PARITY] {clip_name}: saved clip settings differ from "
-                        f"current Generation tab: {', '.join(snapshot_differences)}. "
-                        "Use current Generation settings to synchronize, if desired.\n"
-                    )
-                self._timeline_ref_audio_subjects = [int(x) for x in (settings.get("ref_audio_subjects") or [])]
-                settings["refpacks"] = []  # Timeline RefPacks not enabled in v1
-                self.apply_settings(settings)
-                before = len(self.queue_jobs)
-                # generate() normally resolves Continue last result from the global
-                # queue. For Timeline, its predecessor is explicitly identified.
-                self._timeline_forced_continue_from_job_id = (
-                    queued_timeline_jobs.get(int(spec.get("timeline_index", pos) or 0) - 1)
-                    if settings.get("continue_last_result") else None
-                )
-                try:
-                    self.generate()
-                finally:
-                    self._timeline_forced_continue_from_job_id = None
-                    self._timeline_ref_audio_subjects = []
-                if len(self.queue_jobs) <= before:
-                    # generate() already showed the specific validation dialog.
-                    # Stop here so a later Continue clip can never attach to the
-                    # wrong queue job after an earlier clip failed to enqueue.
-                    return False
-                # Identify the H3 job, not an incidental postprocessing task.
-                new_h3_jobs = [j for j in self.queue_jobs[before:]
-                               if not j.get("job_type") and j.get("mode") in (0, 1, 2)]
-                if len(new_h3_jobs) != 1:
-                    self.append_log(f"[TIMELINE ERROR] Expected one H3 job for {clip_name}, got {len(new_h3_jobs)}.\n")
-                    return False
-                job = new_h3_jobs[0]
-                queued_timeline_jobs[int(spec.get("timeline_index", pos) or 0)] = job["id"]
-                job["timeline_project_id"] = str(getattr(self.timeline_widget, "project", {}).get("project_id", ""))
-                job["timeline_clip_id"] = clip_id
-                job["timeline_clip_index"] = pos
-                job["timeline_clip_name"] = clip_name
-                job["timeline_generation_mode"] = generation_mode
-                job["timeline_previous_trim_in"] = spec.get("timeline_previous_trim_in")
-                job["timeline_previous_trim_out"] = spec.get("timeline_previous_trim_out")
-                job["timeline_preserve_trim_on_replacement"] = bool(spec.get("timeline_preserve_trim_on_replacement", False))
-                job["timeline_edit_mode"] = str(spec.get("edit_mode") or "")
-                job["timeline_use_reference_images"] = bool(use_timeline_refs)
-                job["compiled_prompt"] = str(settings.get("prompt") or "")
-                job["timeline_reference_images"] = copy.deepcopy(spec.get("timeline_reference_images") or spec.get("reference_images") or [])
-                job["timeline_voice_references"] = [
-                    {"path": path, "subject": subject}
-                    for path, subject in zip(timeline_voice_refs, timeline_voice_subjects)
-                ] if use_timeline_refs else []
-                job["timeline_settings_snapshot"] = copy.deepcopy(settings)
-                self.append_log(
-                    f"[TIMELINE H3 PARITY] {clip_name} | mode={job.get('mode_name')} | "
-                    f"predecessor_job={job.get('continue_from_job_number') or '-'} | "
-                    f"manual_source={Path(str(job.get('manual_continue_video'))).name if job.get('manual_continue_video') else '-'} | "
-                    f"audio_memory={bool(job.get('continue_audio_memory'))} | "
-                    f"latent={bool(job.get('latent_continuation'))} | "
-                    f"context={job.get('continue_context_frames') or '-'} | "
-                    f"model={job.get('model_label')} | "
-                    f"sampler={settings.get('sampler')} | scheduler={settings.get('scheduler')} | "
-                    f"steps={settings.get('steps')} | shift={settings.get('shift')} | "
-                    f"audio_shift={settings.get('audio_shift')} | cfg={settings.get('cfg')}\n"
-                )
-                if bool(spec.get("timeline_alternate_candidate", False)):
-                    job["timeline_alternate_candidate"] = True
-                    job["timeline_alternate_candidate_id"] = str(spec.get("timeline_alternate_candidate_id") or "")
-                created.append((clip_id, job.get("id"), job.get("output", ""), job))
-
-            # Add timeline metadata to persisted queue state after every generated
-            # job has been tagged.
-            self._save_queue_state()
-            self._refresh_queue_views()
-            for clip_id, job_id, output, job_info in created:
-                if getattr(self, "timeline_widget", None) is not None:
-                    self.timeline_widget.mark_queued(clip_id, job_id, output, job_info)
-            media_count = sum(1 for spec in specs if str(spec.get("generation_mode") or "") in {"source", "loaded"})
-            suffix = f" + {media_count} loaded video clip" if media_count == 1 else (f" + {media_count} loaded video clips" if media_count else "")
-            self.status.setText(f"Timeline queued: {len(created)} H3 clip(s){suffix}")
-            return True
-        finally:
-            self._timeline_ref_audio_subjects = []
-            # Timeline queuing must not leave the ordinary Generation tab changed
-            # to whatever happened to be the last clip in the project.
-            self.apply_settings(original)
-            self.save_last()
-
-    def _timeline_volume_preview_path(self, path: Path, volume_percent: int) -> Path:
-        """Return a preview-safe media path for >100% timeline gain.
-
-        QAudioOutput can attenuate normal playback but does not provide reliable
-        gain above 100%, so boosted timeline previews get a tiny cached proxy
-        that stream-copies video and re-encodes only audio with FFmpeg.
-        """
-        try:
-            volume_percent = max(0, min(300, int(round(float(volume_percent)))))
-        except Exception:
-            volume_percent = 100
-        if volume_percent <= 100:
-            return path
-        if not ffmpeg_tools_ready():
-            self._ensure_ffmpeg_async()
-            return path
-        try:
-            stat = path.stat()
-            key = hashlib.sha1(f"{path.resolve()}|{stat.st_mtime_ns}|{stat.st_size}|{volume_percent}".encode("utf-8", "ignore")).hexdigest()[:16]
-            cache_dir = ROOT / "jobs" / "timeline_volume_preview"
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            proxy = cache_dir / f"{path.stem}_vol{volume_percent}_{key}.mp4"
-            if proxy.is_file() and proxy.stat().st_size > 0:
-                return proxy
-            cmd = [
-                str(ffmpeg_tool_path("ffmpeg.exe")), "-y", "-nostdin", "-loglevel", "error",
-                "-i", str(path), "-map", "0:v:0", "-map", "0:a?",
-                "-c:v", "copy", "-af", f"volume={volume_percent / 100.0:.3f}",
-                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(proxy),
-            ]
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-            completed = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags, timeout=120)
-            if completed.returncode == 0 and proxy.is_file() and proxy.stat().st_size > 0:
-                return proxy
-        except Exception:
-            pass
-        return path
-
-    def _timeline_soundtrack_preview_path(self, path: Path, trim_in, trim_out, volume_percent, speed_multiplier, soundtrack_preview):
-        """Build/cache a selected-clip preview with the Timeline soundtrack mixed in.
-
-        This lets the soundtrack drive editing decisions without requiring a full
-        Timeline assembly after every clip change. The proxy represents only the
-        selected clip's visible Timeline interval, with any soundtrack/VO/SFX that
-        overlaps that interval positioned at the correct relative time.
-        """
-        data = soundtrack_preview if isinstance(soundtrack_preview, dict) else {}
-        mode = str(data.get("mode") or "mix")
-        if mode not in {"mix", "clips_only", "soundtrack_only"}:
-            mode = "mix"
-        soundtrack_items = [x for x in (data.get("clips") or []) if isinstance(x, dict)]
-        raw_volume_sections = [x for x in (data.get("volume_sections") or []) if isinstance(x, dict)]
-        if not soundtrack_items and mode != "soundtrack_only" and not raw_volume_sections:
-            return None
-        if not ffmpeg_tools_ready():
-            self._ensure_ffmpeg_async()
-            return None
-
-        try:
-            clip_start = max(0.0, float(data.get("timeline_start") or 0.0))
-            clip_duration = max(0.04, float(data.get("timeline_duration") or 0.0))
-            source_duration = float(self._probe_clip_duration(str(path), None) or 0.0)
-            source_trim_in = max(0.0, float(trim_in or 0.0))
-            if trim_out is None:
-                source_trim_out = source_duration if source_duration > 0 else source_trim_in + clip_duration * float(speed_multiplier or 1.0)
-            else:
-                source_trim_out = max(source_trim_in + 0.001, float(trim_out))
-                if source_duration > 0:
-                    source_trim_out = min(source_trim_out, source_duration)
-            source_used = max(0.001, source_trim_out - source_trim_in)
-            speed = max(0.5, min(2.0, float(speed_multiplier or 1.0)))
-            clip_duration = max(0.04, source_used / speed)
-            clip_end = clip_start + clip_duration
-            volume_percent = max(0, min(300, int(round(float(100 if volume_percent is None else volume_percent)))))
-            volume_sections = []
-            for section in raw_volume_sections:
-                try:
-                    start = max(0.0, min(clip_duration, float(section.get("start") or 0.0)))
-                    end = max(start, min(clip_duration, float(section.get("end") or 0.0)))
-                    level = max(0, min(300, int(round(float(section.get("volume_percent", 100))))))
-                except Exception:
-                    continue
-                if end - start > 0.0005:
-                    volume_sections.append({"start": start, "end": end, "volume_percent": level})
-            volume_sections.sort(key=lambda x: (x["start"], x["end"]))
-
-            overlaps = []
-            for item in soundtrack_items:
-                audio_path = Path(str(item.get("path") or ""))
-                if not audio_path.is_file():
-                    continue
-                try:
-                    track_start = max(0.0, float(item.get("timeline_start") or 0.0))
-                    source_track_duration = max(0.0, float(item.get("source_duration") or 0.0))
-                    track_trim_in = max(0.0, float(item.get("trim_in") or 0.0))
-                    raw_out = item.get("trim_out")
-                    track_trim_out = float(raw_out) if raw_out is not None else source_track_duration
-                    if source_track_duration > 0:
-                        track_trim_out = min(max(track_trim_out, track_trim_in), source_track_duration)
-                    natural_duration = max(0.0, track_trim_out - track_trim_in)
-                    raw_end = item.get("timeline_end")
-                    if raw_end is not None:
-                        natural_duration = min(natural_duration, max(0.0, float(raw_end) - track_start))
-                    track_end = track_start + natural_duration
-                    ov_start = max(clip_start, track_start)
-                    ov_end = min(clip_end, track_end)
-                    if ov_end - ov_start <= 0.001:
-                        continue
-                    source_offset = track_trim_in + (ov_start - track_start)
-                    used = ov_end - ov_start
-                    delay = ov_start - clip_start
-                    gain = max(0.0, min(3.0, float(100 if item.get("volume_percent") is None else item.get("volume_percent")) / 100.0))
-                    fade_in = max(0.0, float(item.get("fade_in_seconds") or 0.0))
-                    fade_out = max(0.0, float(item.get("fade_out_seconds") or 0.0))
-                    overlaps.append({
-                        "path": str(audio_path), "source_offset": source_offset,
-                        "duration": used, "delay": delay, "gain": gain,
-                        "track_start": track_start, "track_end": track_end,
-                        "overlap_start": ov_start, "overlap_end": ov_end,
-                        "fade_in": fade_in, "fade_out": fade_out,
-                    })
-                except Exception:
-                    continue
-
-            if not overlaps and mode != "soundtrack_only" and not volume_sections:
-                return None
-
-            stat = path.stat()
-            cache_payload = {
-                "path": str(path.resolve()), "mtime": stat.st_mtime_ns, "size": stat.st_size,
-                "trim_in": source_trim_in, "trim_out": source_trim_out, "volume": volume_percent,
-                "speed": speed, "mode": mode, "clip_start": clip_start, "clip_duration": clip_duration,
-                "overlaps": overlaps, "volume_sections": volume_sections,
-            }
-            key = hashlib.sha1(json.dumps(cache_payload, sort_keys=True, default=str).encode("utf-8", "ignore")).hexdigest()[:20]
-            cache_dir = ROOT / "jobs" / "timeline_soundtrack_preview"
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            proxy = cache_dir / f"{path.stem}_soundtrack_{key}.mp4"
-            if proxy.is_file() and proxy.stat().st_size > 0:
-                return proxy
-
-            ffmpeg = str(ffmpeg_tool_path("ffmpeg.exe"))
-            ffprobe = str(ffmpeg_tool_path("ffprobe.exe"))
-            def has_audio(media_path):
-                try:
-                    cp = subprocess.run(
-                        [ffprobe, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=index", "-of", "csv=p=0", str(media_path)],
-                        capture_output=True, text=True, timeout=5,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-                    )
-                    return cp.returncode == 0 and bool((cp.stdout or "").strip())
-                except Exception:
-                    return False
-
-            args = [ffmpeg, "-y", "-nostdin", "-loglevel", "error"]
-            if source_trim_in > 0.001:
-                args += ["-ss", f"{source_trim_in:.6f}"]
-            args += ["-t", f"{source_used:.6f}", "-i", str(path)]
-            for ov in overlaps:
-                if ov["source_offset"] > 0.001:
-                    args += ["-ss", f"{ov['source_offset']:.6f}"]
-                args += ["-t", f"{ov['duration']:.6f}", "-i", ov["path"]]
-
-            filters = [f"[0:v:0]setpts=(PTS-STARTPTS)/{speed:.6f},fps=24,format=yuv420p[vout]"]
-            if mode in {"mix", "clips_only"} and has_audio(path):
-                gain = max(0.0, min(3.0, volume_percent / 100.0))
-                base_audio_filters = [
-                    "asetpts=PTS-STARTPTS",
-                    f"atempo={speed:.6f}",
-                    f"volume={gain:.6f}",
-                ]
-                for section in volume_sections:
-                    section_gain = max(0.0, min(3.0, float(section["volume_percent"]) / 100.0))
-                    base_audio_filters.append(
-                        f"volume={section_gain:.6f}:enable='between(t,{section['start']:.6f},{section['end']:.6f})'"
-                    )
-                base_audio_filters += [
-                    "aresample=48000",
-                    "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo",
-                ]
-                filters.append("[0:a:0]" + ",".join(base_audio_filters) + "[abase]")
-            else:
-                filters.append(
-                    f"anullsrc=r=48000:cl=stereo,atrim=duration={clip_duration:.6f},asetpts=PTS-STARTPTS[abase]"
-                )
-
-            soundtrack_labels = []
-            for idx, ov in enumerate(overlaps, start=1):
-                label = f"st{idx}"
-                chain = (
-                    f"[{idx}:a:0]asetpts=PTS-STARTPTS,volume={ov['gain']:.6f},"
-                    f"aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
-                )
-                # Reproduce fades when the selected clip contains the actual start
-                # or end of the soundtrack block. Mid-fade slices remain usable but
-                # are not artificially restarted from silence.
-                if ov["fade_in"] > 0.0005 and abs(ov["overlap_start"] - ov["track_start"]) < 0.002:
-                    chain += f",afade=t=in:st=0:d={min(ov['fade_in'], ov['duration']):.6f}"
-                if ov["fade_out"] > 0.0005 and abs(ov["overlap_end"] - ov["track_end"]) < 0.002:
-                    fade_dur = min(ov["fade_out"], ov["duration"])
-                    chain += f",afade=t=out:st={max(0.0, ov['duration'] - fade_dur):.6f}:d={fade_dur:.6f}"
-                delay_ms = max(0, int(round(ov["delay"] * 1000.0)))
-                chain += f",adelay={delay_ms}|{delay_ms}[{label}]"
-                filters.append(chain)
-                soundtrack_labels.append(label)
-
-            current = "abase"
-            for idx, label in enumerate(soundtrack_labels):
-                mixed = f"pmix{idx}"
-                filters.append(
-                    f"[{current}][{label}]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[{mixed}]"
-                )
-                current = mixed
-            filters.append(f"[{current}]atrim=duration={clip_duration:.6f},asetpts=PTS-STARTPTS[aout]")
-
-            args += [
-                "-filter_complex", ";".join(filters),
-                "-map", "[vout]", "-map", "[aout]",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(proxy),
-            ]
-            completed = subprocess.run(
-                args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-            )
-            if completed.returncode == 0 and proxy.is_file() and proxy.stat().st_size > 0:
-                return proxy
-        except Exception:
-            pass
-        return None
-
-    def _preview_timeline_result(self, output, job_id=None, trim_in=None, trim_out=None, volume_percent=100, speed_multiplier=1.0, soundtrack_preview=None):
-        path = Path(str(output or ""))
-        if not path.is_file():
-            QMessageBox.warning(self, "Timeline preview", "The selected timeline output file is no longer on disk.")
-            return False
-        try:
-            volume_percent = max(0, min(300, int(round(float(100 if volume_percent is None else volume_percent)))))
-        except Exception:
-            volume_percent = 100
-
-        # If soundtrack audio overlaps the selected Timeline clip, build a small
-        # cached preview proxy containing exactly that visible clip interval plus
-        # its music/VO/SFX. This avoids a full Timeline assembly just to edit to
-        # music. The ordinary preview path remains unchanged when no soundtrack
-        # overlaps or when Clip audio only is selected.
-        soundtrack_proxy = self._timeline_soundtrack_preview_path(
-            path, trim_in, trim_out, volume_percent, speed_multiplier, soundtrack_preview
-        )
-        if soundtrack_proxy is not None:
-            preview_path = soundtrack_proxy
-            preview_trim_in = None
-            preview_trim_out = None
-            preview_volume = 1.0
-            preview_rate = 1.0
-        else:
-            preview_path = self._timeline_volume_preview_path(path, volume_percent)
-            preview_trim_in = trim_in
-            preview_trim_out = trim_out
-            preview_volume = ((volume_percent / 100.0) if volume_percent <= 100 else 1.0)
-            preview_rate = max(0.5, min(2.0, float(speed_multiplier or 1.0)))
-
-        job = self._job_by_id(job_id) if job_id else None
-        preview_job = copy.deepcopy(job) if isinstance(job, dict) else {}
-        preview_job["output"] = str(preview_path)
-        self._load_preview(
-            preview_job,
-            autoplay=True,
-            trim_in=preview_trim_in,
-            trim_out=preview_trim_out,
-            volume=preview_volume,
-            playback_rate=preview_rate,
-        )
-        return True
-
-    def _open_timeline_output_folder(self, output):
-        path = Path(str(output or ""))
-        folder = path.parent if path.suffix else path
-        if not folder.is_dir():
-            QMessageBox.warning(self, "Timeline output", "The output folder is no longer on disk.")
-            return False
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder.resolve())))
-        return True
-
-    @staticmethod
-    def _timeline_safe_name(text):
-        value = re.sub(r"[^A-Za-z0-9._-]+", "_", str(text or "").strip()).strip("_.")
-        return value or "minimax_timeline"
-
-    def _assembly_trace(self, message):
-        """Best-effort, append-only diagnostic file; independent of queue logging."""
-        try:
-            from datetime import datetime as _dt
-            path = ROOT / "jobs" / "timeline_assembly" / "assembly_diagnostics.log"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8", errors="replace") as handle:
-                handle.write(f"[{_dt.now().isoformat(timespec='seconds')}] {message}\n")
-                handle.flush()
-        except Exception:
-            pass
-
-    def _assemble_timeline_project(self, project):
-        """Join finished timeline clip outputs into one final MP4 without re-encoding."""
-        clips = list((project or {}).get("clips") or [])
-        self._assembly_trace(f"BEGIN project={str((project or {}).get('name'))!r} clips={len(clips)}")
-        if not clips:
-            QMessageBox.warning(self, "Timeline assembly", "The timeline has no clips to assemble.")
-            return False
-        outputs = []
-        resolutions = set()
-        jobs_by_id = {str(j.get("id")): j for j in self.queue_jobs if j.get("id")}
-        for index, clip in enumerate(clips, 1):
-            output = Path(str(clip.get("output") or ""))
-            # Assembly means assembly: dependency/status/stale flags belong to
-            # generation planning, not file concatenation. If a block has a real
-            # video file, use it exactly as it appears in Timeline order.
-            if not output.is_file():
-                QMessageBox.warning(
-                    self,
-                    "Timeline assembly",
-                    f"Clip {index} has no usable output file:\n\n{output}",
-                )
-                return False
-            self._assembly_trace(f"VALIDATE clip {index}/{len(clips)} {str(output)!r}")
-            outputs.append(output)
-            job = jobs_by_id.get(str(clip.get("queue_job_id") or ""))
-            if job and job.get("resolution"):
-                resolutions.add(str(job.get("resolution")))
-            elif clip.get("loaded_resolution"):
-                resolutions.add(str(clip.get("loaded_resolution")))
-        self._assembly_trace("VALIDATE complete; inspecting resolutions")
-        normalize_mixed_resolution = False
-        target_resolution = None
-        if len(resolutions) > 1:
-            # Mixed resolutions are a warning, never a hard blocker.  The user
-            # remains in control: if they choose Assemble anyway, FFmpeg scales
-            # the lower-resolution clips to the largest resolution already in
-            # this timeline while leaving every source MP4 untouched.
-            parsed_resolutions = []
-            for value in sorted(resolutions):
-                match = re.search(r"(\d+)\s*[x×]\s*(\d+)", str(value), re.IGNORECASE)
-                if match:
-                    w, h = int(match.group(1)), int(match.group(2))
-                    if w > 0 and h > 0:
-                        parsed_resolutions.append((w * h, w, h, str(value)))
-            if parsed_resolutions:
-                _, target_w, target_h, _ = max(parsed_resolutions, key=lambda item: (item[0], item[1], item[2]))
-                target_resolution = (target_w, target_h)
-
-            box = QMessageBox(self)
-            box.setIcon(QMessageBox.Icon.Warning)
-            box.setWindowTitle("Timeline assembly")
-            box.setText("The timeline contains clips with different output resolutions:")
-            target_text = (
-                f"\n\nThe assembled video will use {target_resolution[0]} × {target_resolution[1]}; "
-                "lower-resolution clips will be scaled for the final video."
-                if target_resolution else
-                "\n\nThe clips will be normalized during assembly."
-            )
-            box.setInformativeText(
-                "\n".join(sorted(resolutions))
-                + target_text
-                + "\n\nThe original clip files will not be changed."
-            )
-            assemble_anyway = box.addButton("Assemble anyway", QMessageBox.ButtonRole.AcceptRole)
-            box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
-            box.setDefaultButton(assemble_anyway)
-            box.exec()
-            if box.clickedButton() is not assemble_anyway:
-                return False
-            normalize_mixed_resolution = True
-
-        if not ffmpeg_tools_ready():
-            self._ensure_ffmpeg_async()
-            QMessageBox.information(
-                self,
-                "Timeline assembly",
-                "FFmpeg is not ready yet. FrameVision has started preparing it; press Assemble Video again when setup finishes.",
-            )
-            return False
-
-        self._assembly_trace("FFMPEG availability verified; preparing output")
-        # Keep the final assembled video with the Timeline project. Projects made
-        # before project-folder support fall back to the normal standalone output.
-        project_folder = str((project or {}).get("project_folder") or "").strip()
-        out_dir = Path(project_folder) if project_folder else DEFAULT_OUTPUT_DIR
-        out_dir.mkdir(parents=True, exist_ok=True)
-        base = self._timeline_safe_name((project or {}).get("name") or "MiniMax Timeline") + "_assembled"
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        final_path = out_dir / f"{base}_{stamp}.mp4"
-        suffix = 2
-        while final_path.exists():
-            final_path = out_dir / f"{base}_{stamp}_{suffix}.mp4"
-            suffix += 1
-
-        work_dir = ROOT / "jobs" / "timeline_assembly"
-        work_dir.mkdir(parents=True, exist_ok=True)
-        concat_path = work_dir / f"concat_{uuid.uuid4().hex}.txt"
-
-        self._assembly_trace(f"OUTPUT path={str(final_path)!r}; begin media inspection")
-
-        def ffconcat_path(path):
-            return str(path.resolve()).replace("\\", "/").replace("'", "\\'")
-
-        def _sample_boundary_gray_frames(path, start_seconds, frame_count):
-            """Decode up to frame_count tiny grayscale frames at 24 fps."""
-            try:
-                ffmpeg = ffmpeg_tool_path("ffmpeg.exe")
-                start_seconds = max(0.0, float(start_seconds or 0.0))
-                frame_count = max(1, int(frame_count or 1))
-                cmd = [
-                    str(ffmpeg), "-v", "error", "-i", str(path),
-                    "-ss", f"{start_seconds:.6f}", "-frames:v", str(frame_count), "-an",
-                    "-vf", "fps=24,scale=64:64:flags=area,format=gray",
-                    "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1",
-                ]
-                cp = subprocess.run(
-                    cmd, capture_output=True, timeout=15,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                raw = cp.stdout or b""
-                frame_size = 64 * 64
-                if cp.returncode != 0 or len(raw) < frame_size:
-                    return []
-                count = min(frame_count, len(raw) // frame_size)
-                return [raw[i * frame_size:(i + 1) * frame_size] for i in range(count)]
-            except Exception:
-                return []
-
-        def _photometric_frame_mae(a, b):
-            """Compare structure while discounting small brightness/contrast shifts.
-
-            Continuation boundaries can be slightly darker/warmer even when they
-            represent the same temporal image. Align B's mean/std to A before the
-            MAE so overlap detection follows geometry/motion rather than grading.
-            """
-            if not a or not b or len(a) != len(b):
-                return None
-            n = float(len(a))
-            ma = sum(a) / n
-            mb = sum(b) / n
-            va = sum((x - ma) * (x - ma) for x in a) / n
-            vb = sum((x - mb) * (x - mb) for x in b) / n
-            sa = max(1.0, va ** 0.5)
-            sb = max(1.0, vb ** 0.5)
-            scale = sa / sb
-            total = 0.0
-            for x, y in zip(a, b):
-                corrected = (y - mb) * scale + ma
-                total += abs(float(x) - corrected)
-            return total / n
-
-        def _detect_continuation_overlap(prev_path, prev_visible_end, cur_path, cur_start):
-            """Find a repeated tail window at the start of a continuation.
-
-            Search up to 20 frames. A single similar boundary frame is deliberately
-            NOT enough to delete anything; at least 3 consecutive frames must match.
-            This prevents the old one-frame rule from skipping a legitimate next
-            frame while still removing a real re-rendered overlap when H3 supplies
-            one.
-            """
-            max_frames = 20
-            min_overlap = 3
-            threshold = 2.75
-            prev_visible_end = max(0.0, float(prev_visible_end or 0.0))
-            cur_start = max(0.0, float(cur_start or 0.0))
-            prev_start = max(0.0, prev_visible_end - max_frames / 24.0)
-            prev_frames = _sample_boundary_gray_frames(prev_path, prev_start, max_frames)
-            cur_frames = _sample_boundary_gray_frames(cur_path, cur_start, max_frames)
-            if len(prev_frames) < min_overlap or len(cur_frames) < min_overlap:
-                return 0, None, []
-
-            max_overlap = min(max_frames, len(prev_frames), len(cur_frames))
-            candidates = []
-            chosen = 0
-            chosen_score = None
-
-            # Compare the previous visible suffix against the continuation prefix.
-            # Prefer the LONGEST confidently matching overlap, not merely the
-            # lowest single-frame score.
-            for overlap in range(min_overlap, max_overlap + 1):
-                pseq = prev_frames[-overlap:]
-                cseq = cur_frames[:overlap]
-                scores = []
-                for pf, cf in zip(pseq, cseq):
-                    score = _photometric_frame_mae(pf, cf)
-                    if score is None:
-                        scores = []
-                        break
-                    scores.append(float(score))
-                if not scores:
-                    continue
-                avg = sum(scores) / len(scores)
-                peak = max(scores)
-                candidates.append((overlap, avg, peak))
-                # Require both good average agreement and no catastrophic frame.
-                if avg <= threshold and peak <= threshold * 1.8:
-                    chosen = overlap
-                    chosen_score = avg
-
-            return chosen, chosen_score, candidates
-
-        soundtrack_mode = str((project or {}).get("soundtrack_mode") or "mix")
-        if soundtrack_mode not in {"mix", "clips_only", "soundtrack_only"}:
-            soundtrack_mode = "mix"
-
-        soundtrack_specs = []
-        soundtrack_items = [] if soundtrack_mode == "clips_only" else list((project or {}).get("soundtrack_clips") or [])
-        for audio_index, item in enumerate(soundtrack_items, 1):
-            if not isinstance(item, dict):
-                continue
-            audio_path = Path(str(item.get("path") or ""))
-            if not audio_path.is_file():
-                QMessageBox.warning(
-                    self, "Timeline assembly",
-                    f"Soundtrack audio {audio_index} has no usable file:\n\n{audio_path}",
-                )
-                return False
-            try:
-                source_duration = max(0.0, float(item.get("source_duration") or 0.0))
-            except Exception:
-                source_duration = 0.0
-            if source_duration <= 0.0:
-                source_duration = float(self._probe_clip_duration(str(audio_path), None) or 0.0)
-            try:
-                trim_in = max(0.0, float(item.get("trim_in") or 0.0))
-            except Exception:
-                trim_in = 0.0
-            raw_out = item.get("trim_out")
-            try:
-                trim_out = float(raw_out) if raw_out is not None else source_duration
-            except Exception:
-                trim_out = source_duration
-            if source_duration > 0.0:
-                trim_in = min(trim_in, source_duration)
-                trim_out = min(max(trim_out, trim_in), source_duration)
-            try:
-                timeline_start = max(0.0, float(item.get("timeline_start") or 0.0))
-            except Exception:
-                timeline_start = 0.0
-            used = max(0.0, trim_out - trim_in)
-            raw_end = item.get("timeline_end")
-            if raw_end is not None:
-                try:
-                    used = min(used, max(0.0, float(raw_end) - timeline_start))
-                except Exception:
-                    pass
-            if used <= 0.0005:
-                continue
-            try:
-                volume_percent = max(0, min(300, int(round(float(100 if item.get("volume_percent") is None else item.get("volume_percent"))))))
-            except Exception:
-                volume_percent = 100
-            try:
-                fade_in_seconds = max(0.0, min(used, float(item.get("fade_in_seconds") or 0.0)))
-            except Exception:
-                fade_in_seconds = 0.0
-            try:
-                fade_out_seconds = max(0.0, min(used, float(item.get("fade_out_seconds") or 0.0)))
-            except Exception:
-                fade_out_seconds = 0.0
-            soundtrack_specs.append((item, audio_path, trim_in, used, timeline_start, volume_percent, fade_in_seconds, fade_out_seconds))
-        has_soundtrack = bool(soundtrack_specs)
-        if soundtrack_mode == "soundtrack_only" and not has_soundtrack:
-            QMessageBox.warning(
-                self,
-                "Timeline assembly",
-                "Soundtrack only is selected, but there is no usable soundtrack audio on the timeline."
-            )
-            return False
-
-        # The timeline trimmer is non-destructive: in/out points live only in
-        # project JSON.  Do not rely on concat-demuxer inpoint/outpoint here:
-        # those directives are timestamp/keyframe sensitive and can leak source
-        # preroll into the assembled result.  When a trim is present we instead
-        # open every source as its own input with an exact seek/duration and then
-        # concatenate reset-timestamp streams in a filter graph.
-        trim_specs = []
-        has_trim = False
-        has_volume_adjustment = False
-        has_volume_sections = False
-        has_audio_fade = False
-        has_video_edge_fade = False
-        has_speed_adjustment = False
-        has_transition = False
-        has_loaded_media = any(str(c.get("generation_mode") or "") == "loaded" for c in clips)
-        boundary_match_info = []
-        for clip_index, (clip, path) in enumerate(zip(clips, outputs)):
-            try:
-                user_trim_in = max(0.0, float(clip.get("trim_in") or 0.0))
-            except Exception:
-                user_trim_in = 0.0
-
-            # Assembly timing must follow the visible Timeline exactly. Do not
-            # silently drop/re-align continuation frames here: hidden overlap
-            # removal changes clip duration without changing Timeline geometry,
-            # which shifts every later clip against the soundtrack.
-            is_continuation = str(clip.get("generation_mode") or "new") == "continue"
-            auto_overlap_drop_frames = 0
-            trim_in = user_trim_in
-            effective_start = trim_in
-
-            raw_out = clip.get("trim_out")
-            try:
-                trim_out = float(raw_out) if raw_out is not None else None
-            except Exception:
-                trim_out = None
-            source_duration = float(self._probe_clip_duration(str(path), clip.get("frames")) or 0.0)
-            if source_duration > 0:
-                effective_start = min(effective_start, max(0.0, source_duration - 0.001))
-                trim_in = effective_start
-                if trim_out is None:
-                    trim_out = source_duration
-                else:
-                    trim_out = min(max(trim_out, effective_start + 0.001), source_duration)
-            elif trim_out is None:
-                trim_out = effective_start + max(0.001, float(clip.get('frames') or 24) / 24.0)
-            effective_duration = max(0.001, float(trim_out) - effective_start)
-            trimmed = effective_start > 0.001 or (source_duration > 0 and trim_out < source_duration - 0.02)
-            has_trim = has_trim or trimmed
-            try:
-                volume_percent = max(0, min(300, int(round(float(100 if clip.get("volume_percent") is None else clip.get("volume_percent"))))))
-            except Exception:
-                volume_percent = 100
-            has_volume_adjustment = has_volume_adjustment or volume_percent != 100
-            try:
-                speed_multiplier = max(0.5, min(2.0, round(float(clip.get("speed_multiplier", 1.0) or 1.0), 2)))
-            except Exception:
-                speed_multiplier = 1.0
-            final_duration = max(0.001, float(effective_duration) / float(speed_multiplier))
-            volume_sections = []
-            raw_sections = clip.get("volume_sections") if isinstance(clip.get("volume_sections"), list) else []
-            for section in raw_sections:
-                if not isinstance(section, dict):
-                    continue
-                try:
-                    section_start = max(0.0, min(final_duration, float(section.get("start") or 0.0)))
-                    section_end = max(section_start, min(final_duration, float(section.get("end") or 0.0)))
-                    section_volume = max(0, min(300, int(round(float(section.get("volume_percent", 100))))))
-                except Exception:
-                    continue
-                if section_end - section_start > 0.0005:
-                    volume_sections.append((section_start, section_end, section_volume))
-            volume_sections.sort(key=lambda x: (x[0], x[1]))
-            has_volume_sections = has_volume_sections or bool(volume_sections)
-            try:
-                audio_fade_in_seconds = max(0.0, min(final_duration, float(clip.get("audio_fade_in_seconds") or 0.0)))
-            except Exception:
-                audio_fade_in_seconds = 0.0
-            try:
-                audio_fade_out_seconds = max(0.0, min(final_duration, float(clip.get("audio_fade_out_seconds") or 0.0)))
-            except Exception:
-                audio_fade_out_seconds = 0.0
-            has_audio_fade = has_audio_fade or audio_fade_in_seconds > 0.0005 or audio_fade_out_seconds > 0.0005
-            try:
-                video_fade_in_seconds = max(0.0, min(final_duration, float(clip.get("video_fade_in_seconds") or 0.0)))
-            except Exception:
-                video_fade_in_seconds = 0.0
-            try:
-                video_fade_out_seconds = max(0.0, min(final_duration, float(clip.get("video_fade_out_seconds") or 0.0)))
-            except Exception:
-                video_fade_out_seconds = 0.0
-            has_video_edge_fade = has_video_edge_fade or video_fade_in_seconds > 0.0005 or video_fade_out_seconds > 0.0005
-            has_speed_adjustment = has_speed_adjustment or abs(speed_multiplier - 1.0) > 0.0001
-            transition_name = str(clip.get("transition_to_next") or "none").strip().lower()
-            has_transition = has_transition or transition_name not in {"", "none"}
-            trim_specs.append((clip, path, trim_in, trim_out, effective_duration, volume_percent, speed_multiplier, auto_overlap_drop_frames, audio_fade_in_seconds, audio_fade_out_seconds, video_fade_in_seconds, video_fade_out_seconds, volume_sections))
-
-        # The previous seam-color experiment is intentionally disabled. Testing
-        # showed that correcting RGB/luma did not remove the perceptual join. Keep
-        # assembly visually faithful to the generated clips while boundary-frame
-        # matching above decides whether frame 0 should actually be removed.
-        seam_color_corrections = {}
-        has_seam_color_match = False
-
-        self._assembly_trace("MEDIA inspection complete; preparing FFmpeg inputs and filters")
-        # The concat recipe remains useful for the unchanged fast stream-copy path.
-        concat_lines = [f"file '{ffconcat_path(path)}'\n" for path in outputs]
-        concat_path.write_text("".join(concat_lines), encoding="utf-8")
-
-        has_auto_overlap_trim = False
-        if has_trim or normalize_mixed_resolution or has_volume_adjustment or has_volume_sections or has_audio_fade or has_video_edge_fade or has_speed_adjustment or has_transition or has_soundtrack or has_loaded_media or has_seam_color_match:
-            # Re-encode when Timeline editing requires it, or whenever a ready-made
-            # external clip is present. Imported media may use different codecs,
-            # frame rates or audio formats, so normalize it to the same 24-fps /
-            # stereo assembly pipeline instead of trusting concat stream-copy.
-            # Each clip
-            # is an independent input so trim-in is exact and cannot be defeated by
-            # concat-demuxer timestamps/keyframes.  Sources remain untouched.
-            args = ["-y"]
-            input_meta = []
-
-            def _input_has_audio(path):
-                try:
-                    exe = ffmpeg_tool_path("ffprobe.exe")
-                    out = subprocess.check_output(
-                        [str(exe), "-v", "error", "-select_streams", "a:0",
-                         "-show_entries", "stream=index", "-of", "csv=p=0", str(path)],
-                        text=True, stderr=subprocess.DEVNULL, timeout=4.0,
-                    ).strip()
-                    return bool(out)
-                except Exception:
-                    return False
-
-            for _clip, path, trim_in, trim_out, effective_duration, volume_percent, speed_multiplier, auto_overlap_drop_frames, audio_fade_in_seconds, audio_fade_out_seconds, video_fade_in_seconds, video_fade_out_seconds, volume_sections in trim_specs:
-                self._assembly_trace(f"FFMPEG input {len(input_meta)+1}/{len(trim_specs)}: {str(path)!r} duration={effective_duration:.3f} trim={trim_in:.3f}-{trim_out:.3f}")
-                # Input-side seek is used for ordinary user trims. When automatic
-                # overlap matching finds a repeated continuation prefix, start at
-                # source time zero and decode that extra overlap because it is
-                # removed exactly in the filter graph below.
-                if trim_in > 0.001:
-                    args += ["-ss", f"{trim_in:.6f}"]
-                read_duration = effective_duration
-                args += ["-t", f"{read_duration:.6f}", "-i", str(path)]
-                input_meta.append((len(input_meta), path, effective_duration, _input_has_audio(path), volume_percent, speed_multiplier, auto_overlap_drop_frames, audio_fade_in_seconds, audio_fade_out_seconds, video_fade_in_seconds, video_fade_out_seconds, volume_sections))
-
-            filter_parts = []
-            synthetic_audio_inputs = []
-            video_labels = []
-            audio_labels = []
-            final_durations = []
-
-            # Normalize each clip into an independent, zero-based 24-fps video
-            # stream and 48-kHz stereo audio stream. xfade is strict about frame
-            # rate/timebase/geometry compatibility, so normalizing here keeps the
-            # transition path deterministic while leaving source MP4s untouched.
-            for i, path, effective_duration, has_audio, volume_percent, speed_multiplier, auto_overlap_drop_frames, audio_fade_in_seconds, audio_fade_out_seconds, video_fade_in_seconds, video_fade_out_seconds, volume_sections in input_meta:
-                final_duration = max(0.001, float(effective_duration) / float(speed_multiplier))
-                final_durations.append(final_duration)
-                vlabel = f"v{i}"
-                # Remove exactly the repeated prefix detected by the overlap
-                # search. If no multi-frame overlap was proven, preserve frame 0.
-                vprefix = f"[{i}:v:0]"
-                # Enforce the Timeline's visible source duration again in the
-                # filter graph. Input-side -ss/-t is useful for efficiency, but
-                # this trim is the authoritative boundary for final assembly.
-                vchain = (
-                    vprefix
-                    + f"trim=start=0:duration={effective_duration:.6f},"
-                    + f"setpts=(PTS-STARTPTS)/{speed_multiplier:.3f},fps=24,settb=AVTB"
-                )
-                if normalize_mixed_resolution and target_resolution:
-                    tw, th = target_resolution
-                    vchain += (
-                        f",scale={tw}:{th}:force_original_aspect_ratio=decrease"
-                        f",pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2"
-                    )
-                # Normalize square pixels for every input after any scale/pad.
-                # FFmpeg concat/xfade requires identical SAR, not just dimensions.
-                vchain += ",setsar=1,format=yuv420p"
-                correction = seam_color_corrections.get(i)
-                if correction:
-                    base_label = f"vbase{i}"
-                    orig_label = f"vorig{i}"
-                    corr_src_label = f"vcsrc{i}"
-                    corr_label = f"vcorr{i}"
-                    filter_parts.append(vchain + f"[{base_label}]")
-                    filter_parts.append(f"[{base_label}]split=2[{orig_label}][{corr_src_label}]")
-                    filter_parts.append(
-                        f"[{corr_src_label}]"
-                        f"colorchannelmixer=rr={correction['r']:.6f}:gg={correction['g']:.6f}:bb={correction['b']:.6f},"
-                        f"eq=contrast={correction['contrast']:.6f}:brightness={correction['brightness']:.6f}"
-                        f"[{corr_label}]"
-                    )
-                    fade_seconds = max(0.05, min(final_duration, float(correction.get('fade_seconds') or 0.75)))
-                    filter_parts.append(
-                        f"[{corr_label}][{orig_label}]"
-                        f"blend=all_expr='if(lt(T,{fade_seconds:.6f}),"
-                        f"A*(1-T/{fade_seconds:.6f})+B*(T/{fade_seconds:.6f}),B)':shortest=1"
-                        f"[{vlabel}]"
-                    )
-                    # Edge fades are applied after color matching so black remains
-                    # neutral and is never tinted by an RGB correction.
-                    if video_fade_in_seconds > 0.0005 or video_fade_out_seconds > 0.0005:
-                        faded_label = f"vfaded{i}"
-                        fade_chain = f"[{vlabel}]"
-                        if video_fade_in_seconds > 0.0005:
-                            fade_chain += f"fade=t=in:st=0:d={video_fade_in_seconds:.6f}:color=black"
-                        if video_fade_out_seconds > 0.0005:
-                            if not fade_chain.endswith(']'):
-                                fade_chain += ','
-                            fade_out_start = max(0.0, final_duration - video_fade_out_seconds)
-                            fade_chain += f"fade=t=out:st={fade_out_start:.6f}:d={video_fade_out_seconds:.6f}:color=black"
-                        filter_parts.append(fade_chain + f"[{faded_label}]")
-                        vlabel = faded_label
-                else:
-                    if video_fade_in_seconds > 0.0005:
-                        vchain += f",fade=t=in:st=0:d={video_fade_in_seconds:.6f}:color=black"
-                    if video_fade_out_seconds > 0.0005:
-                        fade_out_start = max(0.0, final_duration - video_fade_out_seconds)
-                        vchain += f",fade=t=out:st={fade_out_start:.6f}:d={video_fade_out_seconds:.6f}:color=black"
-                    filter_parts.append(vchain + f"[{vlabel}]")
-                video_labels.append(vlabel)
-
-                if has_audio:
-                    alabel = f"a{i}"
-                    gain = max(0.0, min(3.0, float(volume_percent) / 100.0))
-                    aprefix = f"[{i}:a:0]"
-                    audio_filters = [
-                        f"atrim=start=0:duration={effective_duration:.6f}",
-                        f"asetpts=PTS-STARTPTS",
-                        f"atempo={speed_multiplier:.3f}",
-                        f"volume={gain:.3f}",
-                    ]
-                    # Per-range volume is relative to the clip's normal volume and
-                    # is evaluated after speed, so the entered times match what the
-                    # user sees/hears on the Timeline. 0% cleanly mutes only that
-                    # range without changing audio duration or lip-sync.
-                    for section_start, section_end, section_volume in volume_sections:
-                        section_gain = max(0.0, min(3.0, float(section_volume) / 100.0))
-                        audio_filters.append(
-                            f"volume={section_gain:.6f}:enable='between(t,{section_start:.6f},{section_end:.6f})'"
-                        )
-                    # Fade is intentionally applied AFTER the clip gain. So a clip
-                    # set to 75% fades from silence up to exactly 75%, never back
-                    # to 100%.
-                    if audio_fade_in_seconds > 0.0005:
-                        audio_filters.append(f"afade=t=in:st=0:d={audio_fade_in_seconds:.6f}")
-                    if audio_fade_out_seconds > 0.0005:
-                        fade_out_start = max(0.0, final_duration - audio_fade_out_seconds)
-                        audio_filters.append(f"afade=t=out:st={fade_out_start:.6f}:d={audio_fade_out_seconds:.6f}")
-                    # A source audio stream can be a few milliseconds (or more)
-                    # shorter than its video stream because of AAC packetisation,
-                    # encoder delay/padding, imported media, etc. If we concatenate
-                    # those naturally-short audio streams as-is, every tiny
-                    # difference accumulates and later clips start progressively
-                    # earlier than their video. That shows up as lip-sync drift near
-                    # the end of a long Timeline even though each source MP4 is in
-                    # sync when played by itself.
-                    #
-                    # Force every clip's processed audio segment to the exact same
-                    # effective Timeline duration as its processed video segment.
-                    # apad only contributes silence when the decoded audio is short;
-                    # atrim also caps audio that is longer. Reset PTS once more after
-                    # that normalization so concat/acrossfade always receives a
-                    # zero-based, duration-locked stream.
-                    audio_filters.extend([
-                        "aresample=48000",
-                        "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo",
-                        "apad",
-                        f"atrim=duration={final_duration:.6f}",
-                        "asetpts=PTS-STARTPTS",
-                    ])
-                    filter_parts.append(aprefix + ",".join(audio_filters) + f"[{alabel}]")
-                    audio_labels.append(alabel)
-                else:
-                    synthetic_audio_inputs.append((i, final_duration))
-                    audio_labels.append(None)
-
-            # Append silent audio inputs only for source clips without an audio
-            # stream. This keeps video/audio chain lengths identical.
-            next_input = len(input_meta)
-            for clip_i, duration in synthetic_audio_inputs:
-                args += ["-f", "lavfi", "-t", f"{duration:.6f}", "-i", "anullsrc=r=48000:cl=stereo"]
-                alabel = f"a{clip_i}"
-                filter_parts.append(
-                    f"[{next_input}:a:0]asetpts=PTS-STARTPTS,"
-                    f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[{alabel}]"
-                )
-                audio_labels[clip_i] = alabel
-                next_input += 1
-
-            # Soundtrack inputs are independent audio-only sources. They are
-            # trimmed non-destructively, normalized to stereo/48 kHz, delayed to
-            # their exact timeline start position, then mixed over the assembled
-            # clip audio after all clip-to-clip transitions are resolved.
-            soundtrack_labels = []
-            for sidx, (_item, audio_path, trim_in, used_duration, timeline_start, volume_percent, fade_in_seconds, fade_out_seconds) in enumerate(soundtrack_specs):
-                if trim_in > 0.001:
-                    args += ["-ss", f"{trim_in:.6f}"]
-                args += ["-t", f"{used_duration:.6f}", "-i", str(audio_path)]
-                input_index = next_input
-                next_input += 1
-                label = f"st{sidx}"
-                gain = max(0.0, min(3.0, float(volume_percent) / 100.0))
-                delay_ms = max(0, int(round(float(timeline_start) * 1000.0)))
-                audio_filters = [
-                    "asetpts=PTS-STARTPTS",
-                    f"volume={gain:.3f}",
-                    "aresample=48000",
-                    "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo",
-                ]
-                if fade_in_seconds > 0.0005:
-                    audio_filters.append(f"afade=t=in:st=0:d={fade_in_seconds:.6f}")
-                if fade_out_seconds > 0.0005:
-                    fade_out_start = max(0.0, used_duration - fade_out_seconds)
-                    audio_filters.append(f"afade=t=out:st={fade_out_start:.6f}:d={fade_out_seconds:.6f}")
-                audio_filters.append(f"adelay={delay_ms}|{delay_ms}")
-                filter_parts.append(f"[{input_index}:a:0]" + ",".join(audio_filters) + f"[{label}]")
-                soundtrack_labels.append(label)
-
-            allowed_transitions = {
-                "fade", "dissolve", "wipeleft", "wiperight", "wipeup", "wipedown",
-                "slideleft", "slideright", "slideup", "slidedown",
-                "smoothleft", "smoothright", "smoothup", "smoothdown",
-                "circleopen", "circleclose", "pixelize", "radial", "zoomin",
-            }
-
-            # Build the timeline from left to right. A transition is stored on the
-            # outgoing edge of clip i, so it overlaps clip i with clip i+1 and
-            # shortens total timeline duration by exactly that overlap.
-            current_v = video_labels[0]
-            current_a = audio_labels[0]
-            current_duration = final_durations[0]
-            for i in range(1, len(input_meta)):
-                edge_clip = trim_specs[i - 1][0]
-                transition = str(edge_clip.get("transition_to_next") or "none").strip().lower()
-                requested = float(edge_clip.get("transition_duration", 0.5) or 0.5)
-                requested = max(0.1, min(3.0, round(requested, 1)))
-                # xfade must leave at least one frame of valid material on both
-                # sides. Clamp pathological saved values instead of failing the
-                # entire assembly job.
-                max_overlap = max(0.0, min(current_duration, final_durations[i]) - (1.0 / 24.0))
-                duration = min(requested, max_overlap) if transition in allowed_transitions else 0.0
-
-                next_v = video_labels[i]
-                next_a = audio_labels[i]
-                if duration > 0.0005:
-                    offset = max(0.0, current_duration - duration)
-                    out_v = f"vx{i}"
-                    filter_parts.append(
-                        f"[{current_v}][{next_v}]xfade=transition={transition}:"
-                        f"duration={duration:.6f}:offset={offset:.6f}[{out_v}]"
-                    )
-
-                    audio_mode = str(edge_clip.get("transition_audio_mode") or "crossfade").strip().lower()
-                    out_a = f"ax{i}"
-                    if audio_mode == "hard_cut":
-                        # Visual overlap still reduces timeline length. A hard audio
-                        # cut therefore drops the overlapped tail of the outgoing
-                        # audio and starts the next clip's audio at the cut point.
-                        cut_a = f"acut{i}"
-                        filter_parts.append(
-                            f"[{current_a}]atrim=start=0:end={offset:.6f},asetpts=PTS-STARTPTS[{cut_a}]"
-                        )
-                        filter_parts.append(f"[{cut_a}][{next_a}]concat=n=2:v=0:a=1[{out_a}]")
-                    else:
-                        # 'fade_out_in' deliberately uses a steeper exponential
-                        # curve, producing a deeper dip around the seam than the
-                        # normal linear crossfade while preserving sync/duration.
-                        curve = "exp" if audio_mode == "fade_out_in" else "tri"
-                        filter_parts.append(
-                            f"[{current_a}][{next_a}]acrossfade=d={duration:.6f}:c1={curve}:c2={curve}[{out_a}]"
-                        )
-                    current_v, current_a = out_v, out_a
-                    current_duration = current_duration + final_durations[i] - duration
-                else:
-                    out_v = f"vc{i}"
-                    out_a = f"ac{i}"
-                    filter_parts.append(f"[{current_v}][{next_v}]concat=n=2:v=1:a=0[{out_v}]")
-                    filter_parts.append(f"[{current_a}][{next_a}]concat=n=2:v=0:a=1[{out_a}]")
-                    current_v, current_a = out_v, out_a
-                    current_duration += final_durations[i]
-
-            if soundtrack_mode == "mix":
-                for sidx, soundtrack_label in enumerate(soundtrack_labels):
-                    mixed = f"amix{sidx}"
-                    filter_parts.append(
-                        f"[{current_a}][{soundtrack_label}]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[{mixed}]"
-                    )
-                    current_a = mixed
-            elif soundtrack_mode == "soundtrack_only":
-                if len(soundtrack_labels) == 1:
-                    soundtrack_mix = soundtrack_labels[0]
-                else:
-                    soundtrack_mix = "soundtrack_mix"
-                    joined = "".join(f"[{label}]" for label in soundtrack_labels)
-                    filter_parts.append(
-                        f"{joined}amix=inputs={len(soundtrack_labels)}:duration=longest:dropout_transition=0:normalize=0[{soundtrack_mix}]"
-                    )
-                soundtrack_only = "soundtrack_only_out"
-                # Keep final audio exactly as long as the assembled video, including
-                # silence before/after positioned soundtrack clips.
-                filter_parts.append(
-                    f"[{soundtrack_mix}]apad=pad_dur={current_duration:.6f},atrim=duration={current_duration:.6f},"
-                    f"asetpts=PTS-STARTPTS[{soundtrack_only}]"
-                )
-                current_a = soundtrack_only
-
-            filter_parts.append(f"[{current_v}]setpts=PTS-STARTPTS[vout]")
-            filter_parts.append(f"[{current_a}]asetpts=PTS-STARTPTS[aout]")
-            # Windows CreateProcess has a finite command-line length (~32K UTF-16
-            # characters).  Long timelines generate huge filter graphs; pass the
-            # graph through a file so adding clips cannot prevent FFmpeg starting.
-            # FFmpeg 9+ reads an option value from a file via -/filter_complex;
-            # the legacy -filter_complex_script option was removed.
-            filter_script_path = work_dir / f"filters_{uuid.uuid4().hex}.txt"
-            try:
-                filter_script_path.write_text(";".join(filter_parts), encoding="utf-8")
-            except OSError as exc:
-                QMessageBox.warning(self, "Timeline assembly", f"Could not save the FFmpeg filter script:\n{exc}")
-                return False
-            args += [
-                "-/filter_complex", str(filter_script_path),
-                "-map", "[vout]", "-map", "[aout]",
-                "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-                "-c:a", "aac", "-b:a", "192k",
-                "-movflags", "+faststart",
-                str(final_path),
-            ]
-        else:
-            args = [
-                "-y", "-f", "concat", "-safe", "0", "-i", str(concat_path),
-                "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
-                "-fflags", "+genpts", "-avoid_negative_ts", "make_zero",
-                str(final_path),
-            ]
-
-        self._assembly_trace(f"COMMAND READY input_count={len(outputs)} args_count={len(args)} chars={sum(len(str(v)) for v in args)}")
-        # Assembly is a first-class queue job.  This gives it the same persistent
-        # Pending/Running/Finished lifecycle, cancellation controls and finished-
-        # result autoplay behavior as normal MiniMax renders.
-        active_assembly = next((
-            j for j in self.queue_jobs
-            if j.get("job_type") == "timeline_assembly"
-            and j.get("state") in ("pending", "running")
-            and str(j.get("timeline_project_id") or "") == str((project or {}).get("project_id") or (project or {}).get("id") or (project or {}).get("project_folder") or "")
-        ), None)
-        if active_assembly is not None:
-            try:
-                if concat_path.is_file():
-                    concat_path.unlink()
-            except Exception:
-                pass
-            QMessageBox.information(self, "Timeline assembly", "This timeline already has an assembly job in the queue.")
-            return False
-
-        project_key = str((project or {}).get("project_id") or (project or {}).get("id") or (project or {}).get("project_folder") or "")
-        if target_resolution:
-            queue_resolution = f"{target_resolution[0]} × {target_resolution[1]}"
-        elif len(resolutions) == 1:
-            queue_resolution = next(iter(resolutions))
-        else:
-            queue_resolution = "Timeline"
-        job = {
-            "id": uuid.uuid4().hex,
-            "job_number": self._take_next_job_number(),
-            "job_type": "timeline_assembly",
-            "timeline_project_id": project_key,
-            "state": "pending",
-            "created_at": time.time(),
-            "started_at": None,
-            "finished_at": None,
-            "elapsed": 0,
-            "mode": -1,
-            "mode_name": "Timeline assembly",
-            "model_label": "Timeline assembly",
-            "output": str(final_path),
-            "seed": "—",
-            "actual_seed": None,
-            "resolution": queue_resolution,
-            "frames": None,
-            "steps": None,
-            "prompt": f"Assemble {len(outputs)} timeline clips",
-            "args": list(args),
-            "queue_program": str(ffmpeg_tool_path("ffmpeg.exe")),
-            "progress": None,
-            "phase": "Waiting to assemble",
-            "error": "",
-            "cancel_reason": "",
-            "settings": {},
-            "log_tail": "",
-            "continue_last_result": False,
-            "continue_from_job_id": None,
-            "continue_from_job_number": None,
-            "manual_continue_video": "",
-            "glue_results": False,
-            "timeline_assembly_concat": str(concat_path),
-            "timeline_assembly_filter_script": str(filter_script_path) if "filter_script_path" in locals() else "",
-            "timeline_soundtrack_mode": soundtrack_mode,
-            "timeline_assembly_clip_count": len(outputs),
-            "timeline_assembly_soundtrack_count": len(soundtrack_specs),
-            "timeline_assembly_seam_color_matches": 0,
-            "timeline_assembly_boundary_matches": [],
-            "timeline_assembly_auto_overlap_boundaries": 0,
-            "timeline_assembly_auto_overlap_frames": 0,
-            "timeline_assembly_soundtrack": copy.deepcopy(list((project or {}).get("soundtrack_clips") or [])),
-        }
-        self._assembly_trace(f"QUEUE append job={job['job_number']} ffmpeg={job['queue_program']!r}")
-        self.queue_jobs.append(job)
-        self._save_queue_state()
-        self._refresh_queue_views()
-        if getattr(self, "timeline_widget", None) is not None:
-            self.timeline_widget.mark_assembly_queued(str(final_path), job.get("id"))
-        self.status.setText("Timeline assembly added to queue")
-        self.append_log(
-            f"\n=== TIMELINE ASSEMBLY QUEUED ===\n"
-            f"{self._job_number_text(job)} • Clips: {len(outputs)}\n"
-            f"Assembly timing: exact Timeline trims; hidden overlap trimming disabled\n"
-            f"Output: {final_path}\n"
-        )
-        self._assembly_trace("QUEUE asking to start next pending job")
-        self._start_next_pending()
-        return True
-
-    def _initialize_workspace_tab_bar(self):
-        """Fixed full-width navigation, independent of the shared video preview."""
-        nav = self.workspace_tab_bar
-        bar = self.tabs.tabBar()
-        for index in range(self.tabs.count()):
-            nav.addTab(bar.tabText(index))
-            nav.setTabData(index, bar.tabData(index))
-        nav.setCurrentIndex(self.tabs.currentIndex())
-        nav.currentChanged.connect(self.tabs.setCurrentIndex)
-        nav.tabMoved.connect(self._on_workspace_tab_moved)
-
-    def _sync_workspace_tab_selection(self, index):
-        nav = getattr(self, "workspace_tab_bar", None)
-        if nav is not None and nav.currentIndex() != index:
-            nav.blockSignals(True)
-            try:
-                nav.setCurrentIndex(index)
-            finally:
-                nav.blockSignals(False)
-
-    def _sync_workspace_tab_order(self):
-        """Follow internal tab moves, including settings restoration."""
-        nav = getattr(self, "workspace_tab_bar", None)
-        if nav is None:
-            return
-        bar = self.tabs.tabBar()
-        nav.blockSignals(True)
-        try:
-            for target in range(min(nav.count(), self.tabs.count())):
-                key = bar.tabData(target)
-                source = next((i for i in range(nav.count()) if nav.tabData(i) == key), -1)
-                if source >= 0 and source != target:
-                    nav.moveTab(source, target)
-            nav.setCurrentIndex(self.tabs.currentIndex())
-        finally:
-            nav.blockSignals(False)
-
-    def _on_workspace_tab_moved(self, source, destination):
-        """Move the real page as well when the user drags a visible tab."""
-        self.tabs.tabBar().moveTab(source, destination)
-        self._sync_workspace_tab_selection(self.tabs.currentIndex())
-
-    def _current_tab_order(self):
-        bar = self.tabs.tabBar()
-        order = []
-        for index in range(self.tabs.count()):
-            key = bar.tabData(index)
-            if key:
-                order.append(str(key))
-        return order
-
-    def _restore_tab_order(self, order):
-        if not isinstance(order, (list, tuple)):
-            return
-        requested = [str(key) for key in order if key]
-        if not requested:
-            return
-
-        bar = self.tabs.tabBar()
-        current_key = bar.tabData(self.tabs.currentIndex())
-
-        target = 0
-        for key in requested:
-            source = -1
-            for index in range(self.tabs.count()):
-                if str(bar.tabData(index) or "") == key:
-                    source = index
-                    break
-            if source < 0:
-                continue
-            if source != target:
-                bar.moveTab(source, target)
-            target += 1
-
-        # Keep whichever page was selected before restoration selected afterwards.
-        if current_key:
-            for index in range(self.tabs.count()):
-                if str(bar.tabData(index) or "") == str(current_key):
-                    self.tabs.setCurrentIndex(index)
-                    break
-
-        self._sync_workspace_tab_order()
-
-        # Numeric tab indexes are not stable once users reorder the bar; refresh
-        # the two legacy cached indexes still used by the main GUI.
-        for index in range(self.tabs.count()):
-            key = str(bar.tabData(index) or "")
-            if key == "prompt_builder":
-                self.prompt_builder_tab_index = index
-            elif key == "music_clip_creator":
-                self.music_clip_tab_index = index
-            elif key == "timeline":
-                self.timeline_tab_index = index
-
-    def _sync_cached_tab_indexes(self, *args):
-        self._sync_workspace_tab_order()
-        bar = self.tabs.tabBar()
-        for index in range(self.tabs.count()):
-            key = str(bar.tabData(index) or "")
-            if key == "prompt_builder":
-                self.prompt_builder_tab_index = index
-            elif key == "music_clip_creator":
-                self.music_clip_tab_index = index
-            elif key == "timeline":
-                self.timeline_tab_index = index
-        # A move can change the selected page's numeric index without changing
-        # its identity. Refresh index-based behavior immediately.
-        self._sync_main_generate_button(self.tabs.currentIndex())
-        self._sync_global_preview_for_tab(self.tabs.currentIndex())
 
     def _sync_main_generate_button(self, index=None):
         is_music = (
             getattr(self, "music_clip_widget", None) is not None
             and getattr(self, "music_clip_tab_index", -1) == self.tabs.currentIndex()
         )
-        is_timeline = getattr(self, "timeline_tab_index", -1) == self.tabs.currentIndex()
-        is_beatsync = self._beatsync_is_active()
         if hasattr(self, "gen"):
-            self.gen.setEnabled(True)
-            if self._images_is_active():
-                self.gen.setText("Edit image" if self.image_widget is not None and self.image_widget.mode.currentText() == "Edit" else "Generate image")
-                self.gen.setEnabled(self.image_widget is not None)
-                self.gen.setToolTip("Add an image job to the shared queue.")
-            elif is_beatsync:
-                self.gen.setText("Render video")
-                self.gen.setToolTip("Add a snapshot of the BeatSyncFX effects project to the GrizzlyMax render queue.")
-            elif is_music:
-                self.gen.setText("Create video clip")
-                self.gen.setToolTip(
-                    "Analyze the selected song, use Whisper lyric timing when enabled, build the H3 shot list, queue every missing clip, then queue final trim/assembly."
-                )
-            elif is_timeline:
-                self.gen.setText("Generate Timeline")
-                self.gen.setToolTip("Choose which timeline clips to generate. Nothing is queued until an option is selected.")
-            else:
-                self.gen.setText("Generate")
-                self.gen.setToolTip("Add the current MiniMax generation job to the queue.")
+            self.gen.setText("Create video clip" if is_music else "Generate")
+            self.gen.setToolTip(
+                "Analyze the selected song, use Whisper lyric timing when enabled, build the H3 shot list, queue every missing clip, then queue final trim/assembly."
+                if is_music else "Add the current MiniMax generation job to the queue."
+            )
+
+    def _flash_generate_click(self):
+        """Give immediate visual confirmation that the fixed Generate button was clicked."""
+        if not hasattr(self, "gen"):
+            return
+        is_music = (
+            getattr(self, "music_clip_widget", None) is not None
+            and getattr(self, "music_clip_tab_index", -1) == self.tabs.currentIndex()
+        )
+        self.gen.setText("Create video clip ✓" if is_music else "Generate ✓")
+        # Restore the normal context-sensitive label shortly after the click.
+        QTimer.singleShot(700, self._sync_main_generate_button)
 
     def _main_generate_action(self):
-        if self._images_is_active():
-            if self.image_widget is not None: self.image_widget.generate()
-            return
-        if self._beatsync_is_active():
-            self._queue_beatsync_render()
-            return
-        if getattr(self, "timeline_tab_index", -1) == self.tabs.currentIndex():
-            timeline = getattr(self, "timeline_widget", None)
-            if timeline is not None:
-                # Reuse the Timeline Director's menu and its connected actions.
-                # Never call generate_timeline() without an explicit mode: its
-                # default is "all", which would requeue existing MP4 clips.
-                menu = getattr(timeline, "generate_timeline_menu", None)
-                if menu is not None:
-                    menu.exec(self.gen.mapToGlobal(self.gen.rect().bottomLeft()))
-                else:
-                    QMessageBox.warning(self, "Generate Timeline", "Timeline generation options are unavailable.")
-            return
+        self._flash_generate_click()
         if (
             getattr(self, "music_clip_widget", None) is not None
             and getattr(self, "music_clip_tab_index", -1) == self.tabs.currentIndex()
@@ -6059,6 +3220,10 @@ class MainWindow(QMainWindow):
         for key in ("music_shot_index", "music_project_output", "music_assembly"):
             if key in spec:
                 job[key] = spec[key]
+        if self._framevision_queue_mode():
+            qid = self._enqueue_framevision_minimax_job(job)
+            self.status.setText(f"Added to FrameVision queue: {label}")
+            return qid
         self.queue_jobs.append(job)
         self._save_queue_state()
         self._refresh_queue_views()
@@ -6076,32 +3241,30 @@ class MainWindow(QMainWindow):
             "DDR RAM, CPU load, network DL/UL only above 100 KB/s, and local date/time. Default: On."
         )
         self.system_hud_toggle.toggled.connect(self._set_system_hud_visible)
+        if self._embedded:
+            self.system_hud_toggle.setChecked(False)
+            self.system_hud_toggle.setVisible(False)
         v.addWidget(self.system_hud_toggle)
-
-        # Preview pane is now a permanent application-wide feature.  Keep the
-        # compatibility checkbox object because older settings/utility code still
-        # references it, but do not expose an option that can turn the pane off.
-        self.preview_in_main_toggle = QCheckBox("Show preview pane globally in the app")
-        self.preview_in_main_toggle.setChecked(True)
-        self.preview_in_main_toggle.setVisible(False)
 
         self.sage_attention_enabled = QCheckBox("Enable SageAttention")
         self.sage_attention_enabled.setChecked(False)
-        self.sage_attention_enabled.setToolTip("This affects transformer attention during sampling only; isolated video/audio VAE workers keep their normal attention path. Default: Off.")
+        self.sage_attention_enabled.setToolTip("Transformer attention acceleration during sampling. When Sol-Attn is enabled, SageAttention remains available as the fallback backend. Default: Off.")
         v.addWidget(self.sage_attention_enabled)
 
         self.sol_attention_enabled = QCheckBox("Enable Sol Attention")
         self.sol_attention_enabled.setChecked(False)
-        self.sol_attention_enabled.setToolTip("Enable SOL Attention in the MiniMax H3 generation backend. Default: Off. If SLA is also enabled, SLA takes priority for that job.")
+        self.sol_attention_enabled.setToolTip("Sparse BF16 attention for eligible long MiniMax H3 sequences. Keeps packed conditioning KV exact and falls back to SageAttention/Comfy attention when Sol is unavailable. Default: Off.")
         v.addWidget(self.sol_attention_enabled)
 
         self.sla_attention_enabled = QCheckBox("Enable H3 SLA Attention")
         self.sla_attention_enabled.setChecked(False)
-        self.sla_attention_enabled.setToolTip(
-            "Enable MiniMax H3 block-sparse SLA attention using the tested 0.85 preset and Comfy Kitchen sol_attn kernel. "
-            "SLA takes priority over Sol Attention. On a 24 GB GPU, keep enough runtime-free VRAM for the sparse kernel workspace (about 1.5 GB worked in testing)."
-        )
+        self.sla_attention_enabled.setToolTip("MiniMax H3 SLA block-sparse attention. Uses the tested screenshot preset: sparsity 0.85, block 32, min sequence 12288, dense last step 1, dense step 1, audio protection On, reference protection Off, Comfy Kitchen dense backend and sparse engine. Default: Off.")
         v.addWidget(self.sla_attention_enabled)
+
+        self.comfy_kitchen_enabled = QCheckBox("Enable Comfy Kitchen W4A8 acceleration")
+        self.comfy_kitchen_enabled.setChecked(True)
+        self.comfy_kitchen_enabled.setToolTip("Uses Comfy Kitchen CUDA kernels for supported quantized W4A8 / ConvRot operations. This is separate from SageAttention and both may be enabled together. Default: On.")
+        v.addWidget(self.comfy_kitchen_enabled)
 
         self.spectrum_enabled = QCheckBox("Enable Spectrum feature forecasting")
         self.spectrum_enabled.setChecked(False)
@@ -6109,83 +3272,22 @@ class MainWindow(QMainWindow):
         v.addWidget(self.spectrum_enabled)
 
         self.play_result_finished = QCheckBox("Play result when finished")
-        self.play_result_finished.setChecked(True)
+        self.play_result_finished.setChecked(False)
         v.addWidget(self.play_result_finished)
 
-        # Finished results always use the embedded preview pane.  Retain the old
-        # checkbox as an internal compatibility flag, permanently enabled/hidden.
         self.play_result_queue_player = QCheckBox("Use player in Queue (Off = Windows default player)")
-        self.play_result_queue_player.setChecked(True)
+        self.play_result_queue_player.setChecked(False)
         self.play_result_queue_player.setVisible(False)
+        self.play_result_finished.toggled.connect(self._sync_queue_preview_setting_visibility)
+        v.addWidget(self.play_result_queue_player)
 
         self.auto_update_enabled = QCheckBox("Auto update app")
-        self.auto_update_enabled.setChecked(True)
+        self.auto_update_enabled.setChecked(False)
+        self.auto_update_enabled.setEnabled(False)
         self.auto_update_enabled.setToolTip(
-            "When enabled, checks for application updates 10 seconds after startup."
+            "Disabled in FrameVision: use FrameVision updates and the dedicated MiniMax backend installer."
         )
         v.addWidget(self.auto_update_enabled)
-
-        vsrg = QGroupBox("VSR upscalers")
-        vsrf = QFormLayout(vsrg)
-        self.vsr_strength_combo = QComboBox()
-        for label, value in (("Medium", 0.5), ("Normal", 0.75), ("High", 1.0)):
-            self.vsr_strength_combo.addItem(label, value)
-        index = self.vsr_strength_combo.findData(self._vsr_strength())
-        self.vsr_strength_combo.setCurrentIndex(max(0, index))
-        self.vsr_strength_combo.currentIndexChanged.connect(self._save_vsr_strength)
-        self.vsr_strength_combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.vsr_strength_combo.wheelEvent = lambda event: event.ignore()
-        vsrf.addRow("NVIDIA VSR AI strength", self.vsr_strength_combo)
-        self.vsr_unblur_toggle = QCheckBox("2nd pass to unblur NVIDIA VSR result")
-        self.vsr_unblur_toggle.setChecked(self._vsr_unblur_enabled())
-        self.vsr_unblur_toggle.toggled.connect(self._save_vsr_unblur)
-        vsrf.addRow(self.vsr_unblur_toggle)
-        self.vsr_strength_combo.setToolTip("NVIDIA VSR quality is fixed to ULTRA.")
-        relay_info = QLabel("RelayVSR: X4 INT8 (X1–X4 output; no additional settings).")
-        relay_info.setWordWrap(True)
-        vsrf.addRow(relay_info)
-        v.addWidget(vsrg)
-
-        tg = QGroupBox("Telegram remote control")
-        tf = QFormLayout(tg)
-        tnote = QLabel(
-            "Control the standalone Generation tab from your phone. Uses outbound Telegram long polling only; "
-            "no port forwarding is needed. Only the Telegram user IDs listed below are accepted."
-        )
-        tnote.setWordWrap(True)
-        tf.addRow(tnote)
-        self.telegram_enabled = QCheckBox("Enable Telegram remote control")
-        self.telegram_bot_token = QLineEdit()
-        self.telegram_bot_token.setEchoMode(QLineEdit.EchoMode.Password)
-        self.telegram_bot_token.setPlaceholderText("Bot token from BotFather")
-        self.telegram_allowed_users = QLineEdit()
-        self.telegram_allowed_users.setPlaceholderText("Allowed Telegram user ID(s), comma separated")
-        self.telegram_send_results = QCheckBox("Send finished clips back to Telegram")
-        self.telegram_send_results.setChecked(True)
-        self.telegram_status = QLabel("Telegram: not started")
-        self.telegram_status.setWordWrap(True)
-        tbuttons = QHBoxLayout()
-        self.telegram_connect_btn = QPushButton("Connect / restart")
-        self.telegram_disconnect_btn = QPushButton("Disconnect")
-        self.telegram_test_btn = QPushButton("Save settings")
-        self.telegram_connect_btn.clicked.connect(self._telegram_connect_from_settings)
-        self.telegram_disconnect_btn.clicked.connect(self._telegram_disconnect)
-        self.telegram_test_btn.clicked.connect(self._save_telegram_settings)
-        self.telegram_enabled.toggled.connect(lambda _v: self._save_telegram_settings(silent=True))
-        self.telegram_send_results.toggled.connect(lambda _v: self._save_telegram_settings(silent=True))
-        self.telegram_bot_token.editingFinished.connect(lambda: self._save_telegram_settings(silent=True))
-        self.telegram_allowed_users.editingFinished.connect(lambda: self._save_telegram_settings(silent=True))
-        tbuttons.addWidget(self.telegram_connect_btn)
-        tbuttons.addWidget(self.telegram_disconnect_btn)
-        tbuttons.addWidget(self.telegram_test_btn)
-        tbuttons.addStretch(1)
-        tf.addRow(self.telegram_enabled)
-        tf.addRow("Bot token", self.telegram_bot_token)
-        tf.addRow("Allowed user IDs", self.telegram_allowed_users)
-        tf.addRow(self.telegram_send_results)
-        tf.addRow("Status", self.telegram_status)
-        tf.addRow(tbuttons)
-        v.addWidget(tg)
 
         fontg = QGroupBox("Interface font size")
         fontv = QVBoxLayout(fontg)
@@ -6202,6 +3304,12 @@ class MainWindow(QMainWindow):
         fontrow.addWidget(self.font_size_slider, 1)
         fontrow.addWidget(self.font_size_label)
         fontv.addLayout(fontrow)
+        # FrameVision owns the surrounding UI scale/font behavior.  Keep the
+        # MiniMax standalone font control available only when this window is
+        # running as its own application.
+        if self._embedded:
+            self.font_size_slider.setEnabled(False)
+            fontg.setVisible(False)
         v.addWidget(fontg)
         self.font_size_slider.valueChanged.connect(self._font_size_slider_changed)
 
@@ -6212,7 +3320,7 @@ class MainWindow(QMainWindow):
         v.addWidget(outg)
 
         models = QGroupBox("Model overrides"); mf = QFormLayout(models)
-        mnote = QLabel("Leave a field empty for automatic model discovery. Explicit overrides can use supported INT4/W4A8 or INT8 ConvRot .safetensors checkpoints. Hybrid mode can use a manually selected hybrid checkpoint or auto-discover one.")
+        mnote = QLabel("Leave a field empty for automatic model discovery. The app scans the matching MiniMax model folder and selects a compatible checkpoint; an override can be a .safetensors file or a folder to scan.")
         mnote.setWordWrap(True); mf.addRow(mnote)
         self.check_supported_checkpoints = QPushButton("Check supported checkpoints")
         self.check_supported_checkpoints.setToolTip(
@@ -6222,33 +3330,33 @@ class MainWindow(QMainWindow):
         mf.addRow(self.check_supported_checkpoints)
         self.use_hybrid_model = QCheckBox("Use hybrid model")
         self.use_hybrid_model.setChecked(False)
-        self.use_hybrid_model.setToolTip("When enabled, use one hybrid MiniMax H3 checkpoint for T2VA/FL2VA and Ref2VA. A selected file/folder is preferred; when blank or stale, the MiniMax model folders are scanned automatically for a compatible hybrid .safetensors file. This setting is remembered after restart.")
-        self.hybrid_model = ModelPathRow("Select hybrid MiniMax H3 .safetensors checkpoint")
+        self.use_hybrid_model.setToolTip(
+            "When enabled, the app ignores the separate FL2VA and Ref2VA checkpoint overrides and scans the MiniMax H3 model folders recursively for a .safetensors file with 'hybrid' in its filename. The same hybrid checkpoint is then used for T2VA/FL2VA and Ref2VA jobs."
+        )
         mf.addRow(self.use_hybrid_model)
+        self.hybrid_model = ModelPathRow("Blank = auto-scan for a filename containing hybrid")
+        self.hybrid_model.setToolTip(
+            "Optional explicit hybrid checkpoint override. Select the exact .safetensors hybrid model you want to use, or a folder to scan. "
+            "When this field is set it takes priority over automatic hybrid discovery. The selected checkpoint is used for both FL2VA/T2VA and Ref2VA jobs."
+        )
         mf.addRow("Hybrid checkpoint", self.hybrid_model)
-        self.fl2va_model = ModelPathRow("Blank = auto-scan FL2VA; supports INT4/W4A8 or INT8 override")
-        self.ref2va_model = ModelPathRow("Blank = auto-scan Ref2VA; supports INT4/W4A8 or INT8 override")
+        self.fl2va_model = ModelPathRow("Blank = auto-scan diffusion_models for FL2VA")
+        self.ref2va_model = ModelPathRow("Blank = auto-scan diffusion_models for Ref2VA")
         self.text_encoder_model = ModelPathRow("Blank = auto-scan text_encoders")
         self.video_vae_model = ModelPathRow("Blank = auto-scan models\\minimax_h3\\video_vae")
         self.audio_vae_model = ModelPathRow("Blank = auto-scan audio_vae")
         mf.addRow("FL2VA checkpoint", self.fl2va_model)
         mf.addRow("Ref2VA checkpoint", self.ref2va_model)
         mf.addRow("Text encoder", self.text_encoder_model)
-        self.plato_encoder_button = QPushButton("Prepare / download Plato's Key (experimental)")
-        self.plato_encoder_button.clicked.connect(self.select_plato_encoder)
-        self.text_encoder_model.file_selected.connect(self._plato_existing_selected)
-        self.text_encoder_model.edit.editingFinished.connect(lambda: self._plato_existing_selected(self.text_encoder_model.path()))
-        mf.addRow(self.plato_encoder_button)
-        self.plato_encoder_status = QLabel("Optional Qwen3.5 video encoder. Clear the Text encoder path to restore native auto-scan.")
-        self.plato_encoder_status.setWordWrap(True)
-        mf.addRow(self.plato_encoder_status)
         mf.addRow("Video VAE", self.video_vae_model)
         mf.addRow("Audio VAE", self.audio_vae_model)
-        self.use_hybrid_model.toggled.connect(self._sync_hybrid_model_ui)
-        self._sync_hybrid_model_ui(self.use_hybrid_model.isChecked())
+        self.use_hybrid_model.toggled.connect(self._sync_hybrid_model_controls)
+        self._sync_hybrid_model_controls(self.use_hybrid_model.isChecked())
         v.addWidget(models)
 
         vg = QGroupBox("VRAM Lab / Manager"); vf = QFormLayout(vg)
+        vnote = QLabel("Automatic mode uses VRAM management when needed,leave all settings on default unless when testing or when offloading doesn't work correct with your gpu.")
+        vnote.setWordWrap(True); vf.addRow(vnote)
         self.vram_manager_enabled = QCheckBox("Enable VRAM Manager protection")
         self.vram_manager_enabled.setChecked(True)
         self.vram_manager_enabled.setToolTip("Master switch for MiniMax-aware VRAM protection. With Automatic bypass enabled below, the manager is only injected when the current job is estimated not to fit the detected GPU's available dedicated VRAM.")
@@ -6256,29 +3364,24 @@ class MainWindow(QMainWindow):
 
         self.vram_manager_auto_bypass = QCheckBox("Automatic bypass when job fits")
         self.vram_manager_auto_bypass.setChecked(True)
-        self.vram_manager_auto_bypass.setToolTip("Recommended. At the start of each job, detect GPU total/free dedicated VRAM and estimate native MiniMax H3 sampling demand from resolution and frame count. If the job fits with safety headroom, VRAM Lab is completely bypassed: no sampling hooks, residency manager, allocator guard, or manager-specific Comfy arguments. Uncheck to force VRAM Manager on for every job while the master switch is enabled.")
+        self.vram_manager_auto_bypass.setToolTip("Recommended. At the start of each job, detect GPU total/free dedicated VRAM and estimate native MiniMax H3 sampling demand. Ref2VA jobs with 4 or more visual references automatically force full VRAM Manager protection because large reference conditioning can otherwise make a native diffusion decision spill into shared VRAM. Uncheck to force VRAM Manager on for every job while the master switch is enabled.")
         vf.addRow(self.vram_manager_auto_bypass)
 
         self.vram_residency_engine = QComboBox()
         self.vram_residency_engine.addItem("Static partial (recommended)", "static")
         self.vram_residency_engine.addItem("DynamicVRAM / VBAR", "dynamic")
         self.vram_residency_engine.setCurrentIndex(0)
-        self.vram_residency_engine.setToolTip("Static partial uses GrizzlyMax residency control. DynamicVRAM uses Comfy VBAR for diffusion only (experimental).")
+        self.vram_residency_engine.setToolTip("Static partial disables (Comfy) DynamicVRAM and uses the ModelPatcher partial-residency budget. Test both settings to see whatworks best for you")
         vf.addRow("Residency engine", self.vram_residency_engine)
 
         self.vram_advanced_toggle = QPushButton("▸ Advanced VRAM management")
         self.vram_advanced_toggle.setCheckable(True)
-        self.vram_advanced_toggle.setChecked(False)
-        self.vram_advanced_toggle.setToolTip("Show or hide detailed VRAM tuning. Hiding these settings does not disable them.")
+        self.vram_advanced_toggle.setToolTip("Show or hide detailed tuning without changing VRAM management.")
         vf.addRow(self.vram_advanced_toggle)
         self.vram_advanced_content = QWidget(vg)
         avf = QFormLayout(self.vram_advanced_content)
-        avf.setContentsMargins(0, 4, 0, 0)
-        vnote = QLabel("Automatic mode uses VRAM management when needed. Leave these settings at their defaults unless testing or troubleshooting offloading on your GPU.")
-        vnote.setWordWrap(True)
-        avf.addRow(vnote)
         self.vram_runtime_free = QDoubleSpinBox(); self.vram_runtime_free.setRange(0.10, 8.0); self.vram_runtime_free.setDecimals(2); self.vram_runtime_free.setSingleStep(0.10); self.vram_runtime_free.setValue(0.50); self.vram_runtime_free.setSuffix(" GB")
-        self.vram_runtime_free.setToolTip("Hard safety floor. If CUDA free memory drops below this, the manager asks Comfy to evict model weights. 0.50 GB is the aggressive stock-model starting point; Hybrid mode automatically raises values below 1.50 GB to 1.50 GB.")
+        self.vram_runtime_free.setToolTip("Hard safety floor. If CUDA free memory drops below this, the manager asks Comfy to evict model weights. 0.50 GB is the aggressive 24 GB starting point.")
         avf.addRow("Runtime minimum free", self.vram_runtime_free)
 
         self.vram_text_headroom = QDoubleSpinBox(); self.vram_text_headroom.setRange(0.10, 16.0); self.vram_text_headroom.setDecimals(2); self.vram_text_headroom.setSingleStep(0.25); self.vram_text_headroom.setValue(1.0); self.vram_text_headroom.setSuffix(" GB")
@@ -6333,7 +3436,7 @@ class MainWindow(QMainWindow):
         avf.addRow("Video VAE tile size", self.vram_video_vae_tile_size)
 
         self.vram_video_vae_tile_overlap = QSpinBox(); self.vram_video_vae_tile_overlap.setRange(0, 512); self.vram_video_vae_tile_overlap.setSingleStep(32); self.vram_video_vae_tile_overlap.setValue(64); self.vram_video_vae_tile_overlap.setSuffix(" px")
-        self.vram_video_vae_tile_overlap.setToolTip("Overlap between MiniMax video-VAE spatial tiles. Default: 64 px. Increase it only if visible tile boundaries appear in the final MP4. Overlap must stay smaller than tile size.")
+        self.vram_video_vae_tile_overlap.setToolTip("Overlap between MiniMax video-VAE spatial tiles. Default is 64 px, but lower overlap can make tile boundaries visible in the final MP4. Overlap must stay smaller than tile size.")
         avf.addRow("Video VAE tile overlap", self.vram_video_vae_tile_overlap)
 
         self.vram_audio_vae_reserve = QDoubleSpinBox(); self.vram_audio_vae_reserve.setRange(0.10, 16.0); self.vram_audio_vae_reserve.setDecimals(2); self.vram_audio_vae_reserve.setSingleStep(0.25); self.vram_audio_vae_reserve.setValue(1.0); self.vram_audio_vae_reserve.setSuffix(" GB")
@@ -6343,7 +3446,6 @@ class MainWindow(QMainWindow):
         vf.addRow(self.vram_advanced_content)
         self.vram_advanced_content.hide()
         self.vram_advanced_toggle.toggled.connect(self._set_vram_advanced_expanded)
-        self.vram_advanced_toggle.clicked.connect(lambda _checked: self.save_last())
 
         v.addWidget(vg)
 
@@ -6352,21 +3454,21 @@ class MainWindow(QMainWindow):
         self.extended_logging.setToolTip("Off = normal generation log (loads, settings, sampling/steps, decode, save). On = full diagnostic output including offload/VRAM details. Tile extraction is controlled separately.")
         self.tile_debugging = QCheckBox("Tile debugging"); self.tile_debugging.setChecked(False)
         self.tile_debugging.setToolTip("Off by default. When enabled, extracts a decoded frame plus tile plan/grid/overlay information for debugging video-VAE tile offloading. Leave this OFF unless testing tile offloading with the video VAE.")
-        clear = QPushButton("Clear log"); clear.clicked.connect(self._clear_gui_log)
+        clear = QPushButton("Clear log"); clear.clicked.connect(lambda: self.log.clear())
         top.addWidget(self.extended_logging); top.addWidget(self.tile_debugging); top.addStretch(); top.addWidget(clear); lv.addLayout(top)
         self.log = QPlainTextEdit(); self.log.setReadOnly(True); self.log.setMinimumHeight(300); lv.addWidget(self.log)
-        self.log.setMaximumBlockCount(2000)
         v.addWidget(lg, 1)
 
         credits = QGroupBox("Credits / open-source components")
         cv = QVBoxLayout(credits)
         self.comfy_credit = QLabel(
-            "PySide6 standalone app by Contrinsan.\n\n"
+            "PySide6 GUI and standalone installer by Contrinsan.\n\n"
             "This standalone uses components from ComfyUI (Comfy-Org), such as model-loading / "
             "MiniMax H3 nodes in comfy_extras and MiniMax VAE support to make this work. "
             "ComfyUI is licensed under GPL-3.0.\n\n"
             "INT4 model and text-encoder files used by this install are sourced from Winnougan / "
             "MiniMax-H3-INT4_Convrot_ComfyUI on Hugging Face.\n\n"
+            "Spectrum Feature Forecasting is a standalone MiniMax H3 implementation based on the published Adaptive Spectral Feature Forecasting method by Han et al.\n\n"
             "The integrated Hailuo H3 Prompt Builder is an unofficial community tool created by Bob Doyle Media; "
             "its local server/UI was adapted here with standalone local-LLM and GGUF support."
         )
@@ -6386,158 +3488,21 @@ class MainWindow(QMainWindow):
         cv.addLayout(crow)
         v.addWidget(credits)
         v.addStretch(1)
-        index = self.tabs.addTab(self._scroll_page(body), "Settings")
-        self.tabs.tabBar().setTabData(index, "settings")
-
-    def _set_vram_advanced_expanded(self, expanded):
-        self.vram_advanced_toggle.setText(("▾ " if expanded else "▸ ") + "Advanced VRAM management")
-        self.vram_advanced_content.setVisible(bool(expanded))
-        self._schedule_layout_refresh()
-
-    def _adopt_global_preview_pane(self):
-        """Move the one real preview/player into the application-wide splitter."""
-        if not all(hasattr(self, name) for name in (
-            "preview_pane", "global_preview_host", "global_preview_layout",
-            "queue_preview_host", "generation_preview_host",
-            "queue_splitter", "generation_splitter"
-        )):
-            return
-        try:
-            self.queue_preview_layout.removeWidget(self.preview_pane)
-            self.generation_preview_layout.removeWidget(self.preview_pane)
-            self.preview_pane.setParent(self.global_preview_host)
-            self.global_preview_layout.addWidget(self.preview_pane, 1)
-
-            # The old per-tab preview hosts are retained only as harmless
-            # compatibility shells.  Collapse them completely so each tab uses
-            # its full right-hand workspace inside the shared outer splitter.
-            self.queue_preview_host.hide()
-            self.generation_preview_host.hide()
-            self.queue_splitter.setSizes([0, max(900, self.queue_splitter.width())])
-            self.generation_splitter.setSizes([0, max(900, self.generation_splitter.width())])
-            self.preview_pane.show()
-        except RuntimeError:
-            return
-
-    def _remember_global_preview_width(self, pos, _index):
-        """Remember the user's shared splitter position across tab changes."""
-        try:
-            if self.global_preview_host.isVisible() and int(pos) >= 360:
-                self._global_preview_width = int(pos)
-        except (RuntimeError, AttributeError, TypeError, ValueError):
-            pass
-
-    def _prompt_builder_is_active(self):
-        """Return True only when the actual Prompt Builder page is selected."""
-        try:
-            page = getattr(self, "prompt_builder_page", None)
-            if page is not None:
-                return self.tabs.currentWidget() is page
-            # Compatibility fallback for builds/settings created before the
-            # direct page reference existed.
-            return self.tabs.currentIndex() == int(getattr(self, "prompt_builder_tab_index", -1))
-        except (RuntimeError, AttributeError, TypeError, ValueError):
-            return False
-
-    def _beatsync_is_active(self):
-        """Identify the BeatSyncFX page by widget, even after tab reordering."""
-        try:
-            page = getattr(self, "beatsync_page", None)
-            return page is not None and self.tabs.currentWidget() is page
-        except (RuntimeError, AttributeError):
-            return False
-
-    def _enforce_full_width_workspace(self, *_args):
-        """Both Prompt Builder and BeatSyncFX use the complete tab workspace."""
-        if self._prompt_builder_is_active() or self._beatsync_is_active():
-            try:
-                self.global_preview_host.hide()
-                total = max(1000, self.global_preview_splitter.width())
-                self.global_preview_splitter.setSizes([0, total])
-                self.global_preview_splitter.updateGeometry()
-            except (RuntimeError, AttributeError, TypeError, ValueError):
-                pass
-
-    def _enforce_prompt_builder_full_width(self, *_args):
-        """Keep Prompt Builder full width through delayed WebEngine reloads."""
-        if not self._prompt_builder_is_active():
-            return
-        try:
-            self.global_preview_host.hide()
-            total = max(1000, self.global_preview_splitter.width())
-            self.global_preview_splitter.setSizes([0, total])
-            self.global_preview_splitter.updateGeometry()
-        except (RuntimeError, AttributeError, TypeError, ValueError):
-            return
-
-    def _sync_global_preview_for_tab(self, index=None):
-        """Show the shared preview globally except on the full-width Prompt Builder tab."""
-        if not all(hasattr(self, name) for name in (
-            "global_preview_splitter", "global_preview_host", "preview_pane", "tabs"
-        )):
-            return
-        try:
-            # Keep the old setting permanently enabled for every normal app tab.
-            if hasattr(self, "preview_in_main_toggle"):
-                self.preview_in_main_toggle.blockSignals(True)
-                self.preview_in_main_toggle.setChecked(True)
-                self.preview_in_main_toggle.blockSignals(False)
-
-            # Use the selected page itself rather than relying on a cached tab
-            # index. This remains correct through delayed builder startup/reload.
-            if self._prompt_builder_is_active() or self._beatsync_is_active():
-                self._enforce_full_width_workspace()
-                self._schedule_layout_refresh()
-                return
-
-            self.global_preview_host.show()
-            self.preview_pane.show()
-            total = max(1000, self.global_preview_splitter.width())
-            remembered = int(getattr(self, "_global_preview_width", 520) or 520)
-            # The shared preview is intentionally allowed to occupy up to half
-            # of the available width.  The tab side can shrink below its size
-            # hint because its actual content is scrollable where necessary.
-            max_preview = max(360, total // 2)
-            preview_w = max(360, min(remembered, max_preview))
-            self.global_preview_splitter.setSizes([preview_w, max(1, total - preview_w)])
-            self.global_preview_splitter.updateGeometry()
-            self._schedule_layout_refresh()
-        except (RuntimeError, TypeError, ValueError):
-            return
-
-    def _set_preview_in_main_tab(self, enabled, persist=True):
-        """Backward-compatible setter for the now global preview preference."""
-        enabled = bool(enabled)
-        if hasattr(self, "preview_in_main_toggle") and self.preview_in_main_toggle.isChecked() != enabled:
-            self.preview_in_main_toggle.blockSignals(True)
-            self.preview_in_main_toggle.setChecked(enabled)
-            self.preview_in_main_toggle.blockSignals(False)
-        self._sync_global_preview_for_tab()
-
-        # Save the new global key while also mirroring the legacy key so an older
-        # build can still understand the preference if the user rolls back.
-        if persist and not getattr(self, "_codex_automation", False):
-            try:
-                PRESET_DIR.mkdir(parents=True, exist_ok=True)
-                p = PRESET_DIR / "minimax_h3_gui_last.json"
-                d = {}
-                if p.is_file():
-                    d = json.loads(p.read_text(encoding="utf-8"))
-                d["preview_global"] = enabled
-                d["preview_global_width"] = int(getattr(self, "_global_preview_width", 520) or 520)
-                d["preview_in_main_tab"] = enabled
-                p.write_text(json.dumps(d, indent=2), encoding="utf-8")
-            except Exception:
-                pass
+        self.tabs.addTab(self._scroll_page(body), "Settings")
 
     def _set_system_hud_visible(self, enabled):
-        if hasattr(self, "system_hud"):
+        if self._embedded:
+            if hasattr(self, "system_hud"):
+                self.system_hud.setVisible(False)
+        elif hasattr(self, "system_hud") and isinstance(self.system_hud, SystemHud):
             enabled = bool(enabled)
             self.system_hud.setVisible(enabled)
-            self.system_hud.set_monitoring_enabled(enabled)
+            if enabled:
+                self.system_hud.refresh()
+                if not self.system_hud.timer.isActive(): self.system_hud.timer.start()
+            else:
+                self.system_hud.timer.stop()
         # Persist immediately as well as through the normal last-settings save.
-        if getattr(self, "_codex_automation", False):
-            return
         try:
             PRESET_DIR.mkdir(parents=True, exist_ok=True)
             p = PRESET_DIR / "minimax_h3_gui_last.json"
@@ -6562,20 +3527,20 @@ class MainWindow(QMainWindow):
         self.res_class.setToolTip(
             "Fixed MiniMax H3 resolution preset. No free-form width/height values are used. "
             "The 1280 × 720 display preset generates at MiniMax-valid 1280 × 704 (704p). "
-            "Default: 832 × 448 for 16:9. Higher resolutions need substantially more VRAM/RAM and time."
+            "Default: 832 × 480 for 16:9. Higher resolutions need substantially more VRAM/RAM and time."
         )
         self.resolved.setToolTip("Exact width × height that will be sent to the backend for the selected aspect ratio.")
         self.frames.setToolTip(
             "Fixed MiniMax H3 frame count at 24 FPS. Values below 90 frames are experimental. Normal mode stops at 719 frames = 29.96 seconds. "
             "Enable Experimental long duration for values above 30 seconds, up to 2385 frames = 99.38 seconds. "
-            "The maximum frame count that will actually run depends on the available system RAM and GPU VRAM. Default: 124 frames."
+            "The maximum frame count that will actually run depends on the available system RAM and GPU VRAM. Default: 362 frames."
         )
         self.experimental_long_duration.setToolTip(
             "Unlock experimental H3 durations above the normal 30-second range. Values follow the native 17k+5 frame grid "
             "up to 2385 frames = 99.38 seconds. The maximum duration that will actually run depends on available system RAM "
             "and GPU VRAM; this switch exposes research values and does not guarantee that every resolution or hardware setup can reach 100 seconds."
         )
-        self.steps.setToolTip("Number of diffusion/sampling steps. More steps take longer. Default good quality without a speed LoRA: 20 steps. First-run setting is 15 steps, or 4 when a detected EMA speed LoRA is loaded automatically.")
+        self.steps.setToolTip("Number of diffusion/sampling steps. More steps take longer. Default: 15.")
         self.seed.setToolTip("Random seed. Use -1 for a new random seed each generation. Default: -1 (random).")
         self.prompt.setToolTip(
             "Full video instruction sent to MiniMax H3. You can include action, camera direction, dialogue, "
@@ -6586,30 +3551,26 @@ class MainWindow(QMainWindow):
         self.continue_video.setToolTip("Native H3 FL2VA continuation. The model receives a VAE-encoded block of preceding motion plus the source video's final frame as the exact boundary anchor; this is not last-frame-only I2V.")
         self.glue_results.setToolTip("When enabled, keep the complete source video first and append the newly generated continuation after it. No continuation overlap frames are trimmed from either clip during the glue step.")
         self.continue_last_result.setToolTip("Ignore the manual Continue video field and use the exact previous queue job as this job's continuation source. Pending chained jobs wait for that specific job to finish; the output folder is never scanned for the newest file.")
-        self.continue_context.setToolTip("How much motion history H3 receives before the separate final-frame boundary anchor. With Use latent continuation OFF this history is rebuilt from decoded source-video frames. With it ON the same history duration is taken directly from the saved H3 latent when available. Values use H3's native 17k+5 temporal grid. 90 history frames (~3.75 s) is the default.")
+        self.continue_context.setToolTip("How many source-motion history frames H3 receives before the separate final-frame boundary anchor. Values use H3's native 17k+5 temporal grid so source motion and generated motion stay on the same 24 FPS model clock. 39 history frames (~1.63 s) is the default.")
         self.ref_size.setToolTip(
             "How Ref2VA prepares reference images. 'match' follows the generation/reference sizing behavior; "
             "'max' uses the maximum reference sizing path. Default: match."
         )
         self.ref_images.setToolTip("Ref2VA reference images. MiniMax H3 supports up to 9 images.")
         self.ref_videos.setToolTip("Ref2VA reference videos. MiniMax H3 supports up to 3 videos.")
-        self.ref_audios.setToolTip("Ref2VA standalone audio references. MiniMax H3 supports up to 3 audio files.")
-        self.lock_source_audio.setToolTip(
-            "OFF: all standalone audio files are used as normal Ref2VA references. "
-            "ON: Audio slot 1 becomes the exact source/output track while still helping drive the video timing."
-        )
+        self.ref_audios.setToolTip("Ref2VA standalone audio references. MiniMax H3 supports up to 3 audio files. Use Voice identity mapping below to bind a slot to an H3 Subject for consistent character voices.")
         self.cfg.setToolTip("Classifier-free guidance strength used by the sampler. Default: 1.0.")
         self.shift.setToolTip("Video timestep/sigma shift. Validated starting value for this install: 12.")
         self.audio_shift.setToolTip("Audio timestep/sigma shift. Validated starting value for this install: 3.")
         self.sampler.setToolTip("Diffusion sampler algorithm. Default: Euler. Change only when intentionally testing sampler behavior.")
-        self.scheduler.setToolTip("Sigma/timestep schedule used by the sampler. First-run default is simple without a speed LoRA; when an EMA speed LoRA is auto-detected the app selects beta.")
+        self.scheduler.setToolTip("Sigma/timestep schedule used by the sampler. Default: simple.")
         self.preset_name.setToolTip("Name used when saving the current GUI configuration as a JSON preset.")
 
         self.output_folder.setToolTip(f"Folder for generated MP4 files. Leave empty to use: {DEFAULT_OUTPUT_DIR}")
         self.output_name.setToolTip("Optional MP4 filename. Leave empty to create a timestamped filename automatically.")
         self.fl2va_model.setToolTip("Optional FL2VA INT4 checkpoint override. Select a .safetensors file or its folder. Leave empty for the install default.")
         self.ref2va_model.setToolTip("Optional Ref2VA INT4 checkpoint override. Select a .safetensors file or its folder. Leave empty for the install default.")
-        self.text_encoder_model.setToolTip("Optional native Qwen3-VL override or validated Plato Qwen3.5 BF16 file. Leave empty for native auto-scan.")
+        self.text_encoder_model.setToolTip("Optional Qwen3-VL text-encoder override. Select a .safetensors file or its folder. Leave empty for the install default.")
         self.video_vae_model.setToolTip("Visual/video VAE home is models\\minimax_h3\\video_vae. Leave blank to scan that folder recursively for a compatible single-file video VAE; or select a specific file/folder.")
         self.audio_vae_model.setToolTip("Leave blank to scan models\\minimax_h3\\audio_vae recursively for a compatible audio VAE; or select a specific file/folder.")
         self.extended_logging.setToolTip(
@@ -6628,9 +3589,8 @@ class MainWindow(QMainWindow):
         self.builder_start_btn.setToolTip("Start or restart the local Hailuo H3 Prompt Builder server bundled with this standalone app.")
         self.builder_browser_btn.setToolTip("Open the same local Prompt Builder in your default web browser.")
         self.builder_transfer_btn.setToolTip("Copy the finished H3 prompt into the Generation tab. Supported aspect ratio and nearest approved frame preset are transferred too.")
-        self.gen.setToolTip("Add the current generation settings as a queue job. If nothing is running it starts immediately; otherwise it waits in Pending.")
+        self.gen.setToolTip("Add the current generation settings as a queue job. If nothing is running it starts immediately; otherwise it waits in Pending. This button remains available on every tab.")
         self.cancel.setToolTip("Cancel the currently running queue job completely. Use the Queue tab context menu to cancel and move it back to Pending instead.")
-        self.info_btn.setToolTip("Open the GrizzlyMax feature list in your default web browser.")
         self.openout.setToolTip("Open the configured output folder in Windows Explorer.")
 
     def _update_font_size_label(self, value):
@@ -6658,6 +3618,10 @@ class MainWindow(QMainWindow):
         self.status.setText(f"Font size applied globally: {self._font_size_pt} pt")
 
     def _apply_style(self):
+        # Embedded widgets inherit FrameVision theme and personalization.
+        # Do not clear the host stylesheet or reapply standalone colors.
+        if self._embedded:
+            return
         base = max(5, min(15, int(getattr(self, "_font_size_pt", 10))))
         title = base + 7
         hud = base + 5
@@ -6690,117 +3654,53 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(style)
 
     def _current_resolution(self):
-        aspect = self.aspect.currentText()
-        if aspect == "21:9":
+        if self.aspect.currentText() == "21:9":
             return WIDESCREEN_21_9_PRESETS[self.widescreen_quality.currentText()]
-        return RESOLUTION_PRESETS[self.res_class.currentText()][aspect]
+        return RESOLUTION_PRESETS[self.res_class.currentText()][self.aspect.currentText()]
 
-    def _generation_upscale_engine_changed(self):
-        engine = self.gen_vsr_engine.currentData()
-        previous = self.gen_vsr_scale.currentData()
-        self.gen_vsr_scale.blockSignals(True)
-        self.gen_vsr_scale.clear()
-        for factor in ((1, 2, 3, 4) if engine == "relayvsr" else (1, 2, 3)):
-            self.gen_vsr_scale.addItem(f"x{factor}", factor)
-        idx = self.gen_vsr_scale.findData(previous)
-        self.gen_vsr_scale.setCurrentIndex(idx if idx >= 0 else 0)
-        self.gen_vsr_scale.blockSignals(False)
-        self._sync_resolution()
+    def _set_vram_advanced_expanded(self, expanded):
+        self.vram_advanced_toggle.setText(("▾ " if expanded else "▸ ") + "Advanced VRAM management")
+        self.vram_advanced_content.setVisible(bool(expanded))
 
     def _sync_resolution(self):
-        aspect = self.aspect.currentText()
-        is_widescreen = aspect == "21:9"
-        self.res_class.setVisible(not is_widescreen)
-        self.widescreen_quality.setVisible(is_widescreen)
+        if not hasattr(self, "resolved"):
+            return
+        wide = self.aspect.currentText() == "21:9"
+        self.res_class.setVisible(not wide)
+        self.widescreen_quality.setVisible(wide)
         w, h = self._current_resolution()
-        is_704p = not is_widescreen and self.res_class.currentText() == "1280 × 720"
-        generation_label = f"Generation: {w} × {h}" + (" (704p)" if is_704p else "")
-        if self.gen_vsr_toggle.isChecked():
-            scale = int(self.gen_vsr_scale.currentData() or 2)
-            final_w, final_h = w * scale, h * scale
-            # Keep both dimensions visible: H3 still generates at the native
-            # resolution; the separately queued VSR pass creates the final file.
-            self.resolved.setText(f"{generation_label}\nFinal ({self.gen_vsr_engine.currentText()} x{scale}): {final_w} × {final_h}")
-            self.resolved.setToolTip(
-                f"MiniMax H3 generates {w} × {h}. {self.gen_vsr_engine.currentText()} x{scale} outputs "
-                f"{final_w} × {final_h} when the upscale job finishes."
-            )
+        if not wide and self.res_class.currentText() == "1280 × 720":
+            self.resolved.setText(f"Generation: {w} × {h} (704p)")
         else:
-            # Preserve the pre-existing display when VSR is disabled.
-            self.resolved.setText(generation_label if is_704p else f"{w} × {h}")
-            self.resolved.setToolTip(
-                f"Exact generation and final output size: {w} × {h} (NVIDIA VSR disabled)."
-            )
+            self.resolved.setText(f"{w} × {h}")
+
+        self._sync_taomate()
 
     def _sync_mode(self):
-        i = self.mode.currentIndex(); self.fl_group.setVisible(i == 1); self.ref_group.setVisible(i in (0, 2))
-        # In T2VA, expose only saved RefMods: ordinary image/video/audio inputs
-        # belong to Ref2VA, while T2VA+RefMods is explicitly opt-in.
-        for widget in (self.ref2va_raw_note, self.ref2va_size_label, self.ref_size,
-                       self.ref_images, self.ref_videos, self.ref_audios, self.lock_source_audio):
-            widget.setVisible(i == 2)
+        i = self.mode.currentIndex(); self.fl_group.setVisible(i == 1); self.ref_group.setVisible(i == 2)
+        if hasattr(self, "refmod_group"):
+            self.refmod_group.setVisible(i in (0, 2)); self.t2va_use_refmods.setVisible(i == 0)
         self.refpack_group.setVisible(i == 2)
-        self.t2va_use_refmods.setVisible(i == 0)
-        self.import_batch_button.setVisible(i == 2)
-        self.create_batch_button.setVisible(i == 2)
         self._sync_continue_video_options()
 
     def _sync_continue_video_options(self):
         chain = bool(getattr(self, "continue_last_result", None) and self.continue_last_result.isChecked())
-        latent = bool(getattr(self, "latent_continuation", None) and self.latent_continuation.isChecked())
-        if hasattr(self, "combine_frames_latent"):
-            self.combine_frames_latent.setVisible(latent)
-            self.combine_frames_latent.setEnabled(latent)
-        if hasattr(self, "continue_context"):
-            # The context length controls both native latent history and decoded
-            # frame history, so keep it available in every continuation mode.
-            self.continue_context.setEnabled(True)
         if hasattr(self, "continue_video"):
             self.continue_video.setEnabled(not chain)
-            # When Continue last result is active, the queued dependency is the only
-            # valid source. Clear any manually selected start video immediately so it
-            # cannot linger in the disabled field, be mistaken as still active, or be
-            # persisted back into saved settings.
-            if chain and getattr(self.continue_video, "edit", None) is not None and self.continue_video.edit.text().strip():
-                self.continue_video.edit.clear()
         # A queued-result continuation supplies its own first-frame boundary just like
         # a manually selected Continue Video source. Keep Last frame available as a destination.
         if hasattr(self, "first"):
             self.first.setEnabled(not chain)
-        # Sound memory is useful for either continuation source: the latest queued
-        # result or a manually selected Continue video. Keep the control visible at
-        # all times so its stored ON/OFF state is obvious, and only grey it out when
-        # there is currently no continuation source to take audio history from.
-        manual_source = bool(
-            hasattr(self, "continue_video")
-            and getattr(self.continue_video, "edit", None) is not None
-            and self.continue_video.edit.text().strip()
-        )
-        has_audio_memory_source = bool(chain or manual_source)
         if hasattr(self, "continue_audio_memory_row"):
-            self.continue_audio_memory_row.setVisible(True)
-            self.continue_audio_memory_row.setEnabled(has_audio_memory_source)
+            self.continue_audio_memory_row.setVisible(chain)
         if hasattr(self, "continue_audio_memory"):
-            self.continue_audio_memory.setEnabled(has_audio_memory_source)
+            self.continue_audio_memory.setEnabled(chain)
 
     def current_output_dir(self) -> Path:
         p = self.output_folder.path()
         return Path(p).expanduser() if p else DEFAULT_OUTPUT_DIR
 
-    def open_feature_list(self):
-        path = ROOT / "assets" / "feature_list.html"
-        if not path.is_file():
-            QMessageBox.warning(
-                self,
-                "Info",
-                f"Feature list not found:\n{path}",
-            )
-            return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
-
     def open_output_folder(self):
-        if self._images_is_active() and self.image_widget is not None:
-            self.image_widget.open_output(); return
         p = self.current_output_dir(); p.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(p.resolve())))
 
@@ -6808,254 +3708,37 @@ class MainWindow(QMainWindow):
         folder = self.current_output_dir(); folder.mkdir(parents=True, exist_ok=True)
         name = self.output_name.text().strip()
         if not name:
-            prefix = "minimax_h3_ref2va" if mode == 2 else "minimax_h3"
+            prefix = "minimax_h3_ref2va_int4" if mode == 2 else "minimax_h3_int4"
             name = f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
         if not name.lower().endswith(".mp4"): name += ".mp4"
         return folder / Path(name).name
 
-    def _queue_job_debug_summary(self, job):
-        """Return a verbose human-readable snapshot of the actual queued job state."""
-        job = job or {}
-        lines = []
-        lines.append("=== QUEUE JOB DEBUG SNAPSHOT ===")
-        lines.append(f"{self._job_number_text(job)} | state={job.get('state') or 'pending'} | mode={job.get('mode_name') or job.get('mode') or '?'}")
-        lines.append(f"Internal queue ticket: {job.get('job_number') or '?'} | UUID: {job.get('id') or '?'}")
-        lines.append(f"Output: {job.get('output') or ''}")
-        if job.get('timeline_clip_name'):
-            lines.append(f"Timeline clip: {job.get('timeline_clip_name')} (index {int(job.get('timeline_clip_index') or 0) + 1})")
-        if job.get('timeline_generation_mode'):
-            lines.append(f"Timeline generation mode: {job.get('timeline_generation_mode')}")
-        if job.get('timeline_edit_mode'):
-            lines.append(f"Timeline edit mode: {job.get('timeline_edit_mode')}")
-        if job.get('model_label'):
-            lines.append(f"Model label: {job.get('model_label')}")
-        lines.append("")
-        prompt = str(job.get('compiled_prompt') or job.get('prompt') or '').strip()
-        lines.append("--- Prompt sent to MiniMax ---")
-        lines.append(prompt if prompt else "(empty)")
-        lines.append("")
-        settings = job.get('timeline_settings_snapshot') or job.get('settings') or {}
-        if not isinstance(settings, dict):
-            settings = {}
-        keys = [
-            'mode', 'frames', 'steps', 'cfg', 'shift', 'audio_shift', 'sampler', 'scheduler',
-            'seed', 'aspect', 'resolution', 'widescreen_quality', 'output_folder', 'output_name',
-            'checkpoint', 'model', 'text_encoder', 'vae', 'audio_vae', 'use_hybrid_ref2va',
-        ]
-        lines.append("--- Key settings snapshot ---")
-        for key in keys:
-            if key in settings and settings.get(key) not in (None, '', [], {}):
-                lines.append(f"{key}: {settings.get(key)}")
-        lines.append(f"continue_last_result: {bool(job.get('continue_last_result'))}")
-        lines.append(f"continue_audio_memory: {bool(job.get('continue_audio_memory'))}")
-        lines.append(f"latent_continuation: {bool(job.get('latent_continuation'))}")
-        lines.append(f"combine_frames_latent: {bool(job.get('combine_frames_latent'))}")
-        if job.get('manual_continue_video'):
-            lines.append(f"manual_continue_video: {job.get('manual_continue_video')}")
-        if job.get('resolved_continue_source'):
-            lines.append(f"resolved_continue_source: {job.get('resolved_continue_source')}")
-        if job.get('continue_from_render_number'):
-            lines.append(f"continue_from_render_number: {job.get('continue_from_render_number')}")
-        if job.get('continue_context_frames') not in (None, ''):
-            lines.append(f"continue_context_frames: {job.get('continue_context_frames')}")
-        lines.append("")
-        ref_meta = job.get('timeline_reference_images') or []
-        ref_paths = settings.get('ref_images') or []
-        if ref_meta or ref_paths:
-            lines.append("--- Ref images ---")
-            if ref_meta and isinstance(ref_meta, list):
-                for idx, item in enumerate(ref_meta, 1):
-                    if not isinstance(item, dict):
-                        continue
-                    lines.append(f"Ref {idx} path: {item.get('path') or ''}")
-                    pic = str(item.get('picture_description') or '').strip()
-                    subj = str(item.get('subject_description') or '').strip()
-                    if pic:
-                        lines.append(f"Ref {idx} picture_description: {pic}")
-                    if subj:
-                        lines.append(f"Ref {idx} subject_description: {subj}")
-            else:
-                for idx, path in enumerate(ref_paths, 1):
-                    lines.append(f"Ref {idx} path: {path}")
-            lines.append("")
-        lines.append("--- Full settings JSON snapshot ---")
-        try:
-            lines.append(json.dumps(settings, indent=2, ensure_ascii=False, sort_keys=True))
-        except Exception:
-            lines.append(str(settings))
-        lines.append("")
-        return "\n".join(lines)
-
     def _start_job_log_file(self, job):
-        self._log_clock_start = time.monotonic()
-        self._log_pending_line = ""
-        self._log_pending_time = 0.0
-        self._log_phase = "Worker startup / setup"
-        self._log_phase_start = 0.0
-        self._log_phase_totals = {}
-        self._log_sampling_start = None
-        self._log_sampling_announced = None
-        self._log_last_output = None
         try:
             LOG_DIR.mkdir(parents=True, exist_ok=True)
             stamp=time.strftime('%Y%m%d_%H%M%S')
             path=LOG_DIR / f"minimax_h3_{stamp}_{str(job.get('id',''))[:8]}.log"
             job['log_file']=str(path)
             self._active_log_file=path
-            header = f"=== QUEUE START ===\nOutput: {job.get('output')}\n\n{self._queue_job_debug_summary(job)}\n\n"
-            header += f"Local start: {time.strftime('%Y-%m-%d %H:%M:%S %z')}\n"
-            header += "Elapsed timestamps measure queue-side output receipt (monotonic clock); stage times are approximate.\n\n"
-            path.write_text(header, encoding='utf-8')
+            path.write_text(f"=== QUEUE START ===\nOutput: {job.get('output')}\n", encoding='utf-8')
             return path
         except Exception as exc:
             self._active_log_file=None
             self.append_log(f"Log file warning: {exc}\n")
             return None
 
-    @staticmethod
-    def _log_elapsed_stamp(seconds):
-        ms = max(0, int(seconds * 1000))
-        minutes, rest = divmod(ms, 60000)
-        secs, millis = divmod(rest, 1000)
-        return f"[{minutes:02d}:{secs:02d}.{millis:03d}]"
-
-    def _log_set_phase(self, phase, elapsed):
-        if phase == self._log_phase:
-            return
-        previous = self._log_phase
-        totals = self._log_phase_totals
-        totals[previous] = totals.get(previous, 0.0) + max(0.0, elapsed - self._log_phase_start)
-        self._log_phase = phase
-        self._log_phase_start = elapsed
-
-    def _log_observe_line(self, line, elapsed):
-        # Match existing worker milestones; never modify the raw stream used by the HUD.
-        low = line.strip().lower()
-        if not low:
-            return
-        if re.match(r"^0%\|", low) and self._log_sampling_announced is not None:
-            if self._log_sampling_start is None:
-                self._log_sampling_start = elapsed
-                self._log_set_phase("Sampling", elapsed)
-            return
-        if low.startswith("image_stage "):
-            phase = low[len("image_stage "):].strip()
-            self._log_set_phase("Image: " + phase, elapsed)
-        elif low.startswith("loading video vae and encoding"):
-            self._log_set_phase("Reference video VAE load / visual encoding", elapsed)
-        elif low.startswith("loading audio vae and encoding"):
-            self._log_set_phase("Reference audio VAE load / encoding", elapsed)
-        elif low.startswith("loading") and ("text encoder" in low or "qwen" in low):
-            self._log_set_phase("Text encoder loading", elapsed)
-        elif low.startswith("encoding") and ("prompt" in low or "conditioning" in low):
-            self._log_set_phase("Text / reference conditioning", elapsed)
-        elif low.startswith("loading") and "diffusion" in low:
-            self._log_set_phase("Diffusion loading / setup", elapsed)
-        elif low.startswith("loading lora"):
-            self._log_set_phase("LoRA loading / setup", elapsed)
-        elif low.startswith("sampling ") and "steps" in low and not low.startswith("sampling process"):
-            if self._log_sampling_announced is None:
-                self._log_sampling_announced = elapsed
-            self._log_set_phase("Sampler preparation", elapsed)
-        elif "sampling stage complete" in low or low.startswith("sampling process exited"):
-            self._log_set_phase("Post-sampling / VAE setup", elapsed)
-        elif low.startswith("loading video vae"):
-            self._log_set_phase("Video VAE loading", elapsed)
-        elif low.startswith("decoding video"):
-            self._log_set_phase("Video VAE decoding", elapsed)
-        elif low.startswith("video decode stage complete"):
-            self._log_set_phase("Post-video decode / setup", elapsed)
-        elif low.startswith("loading audio vae"):
-            self._log_set_phase("Audio VAE loading", elapsed)
-        elif low.startswith("decoding audio") or low.startswith("decoding actual minimax generated audio"):
-            self._log_set_phase("Audio VAE decoding", elapsed)
-        elif low.startswith("audio decode stage complete"):
-            self._log_set_phase("Post-audio decode / setup", elapsed)
-        elif low.startswith("muxing"):
-            self._log_set_phase("Muxing / output", elapsed)
-        elif low.startswith("glue results"):
-            self._log_set_phase("Continuation assembly", elapsed)
-        elif low.startswith(("saved with audio:", "saved full video-only fallback:", "saved video-only fallback:", "saved:")):
-            self._log_set_phase("Cleanup / process exit", elapsed)
-
-    def _write_job_log_file(self, text, *, final=False):
-        path = getattr(self, '_active_log_file', None)
-        if not path:
+    def _write_job_log_file(self, text):
+        path=getattr(self, '_active_log_file', None)
+        if not path or not text:
             return
         try:
-            elapsed = time.monotonic() - self._log_clock_start
-            output = []
-            # QProcess chunks can split a line. Preserve it and its first receipt time.
-            # Treat tqdm carriage returns as line boundaries in the saved log only.
-            if text:
-                self._log_last_output = elapsed
-                parts = re.split(r"[\r\n]", text)
-                for i, part in enumerate(parts):
-                    if not self._log_pending_line and part:
-                        self._log_pending_time = elapsed
-                    self._log_pending_line += part
-                    if i < len(parts) - 1:
-                        if self._log_pending_line:
-                            line = self._log_pending_line
-                            t = self._log_pending_time
-                            self._log_observe_line(line, t)
-                            output.append(f"{self._log_elapsed_stamp(t)} {line}\n")
-                        self._log_pending_line = ""
-            if final:
-                if self._log_pending_line:
-                    line = self._log_pending_line
-                    t = self._log_pending_time
-                    self._log_observe_line(line, t)
-                    output.append(f"{self._log_elapsed_stamp(t)} {line}\n")
-                    self._log_pending_line = ""
-                phase = self._log_phase
-                self._log_phase_totals[phase] = self._log_phase_totals.get(phase, 0.0) + max(0.0, elapsed - self._log_phase_start)
-                output.append("\n=== PERFORMANCE SUMMARY (queue-observed) ===\n")
-                if self._log_sampling_start is not None:
-                    output.append(f"Time to first sampler progress: {self._log_sampling_start:.3f}s\n")
-                if self._log_sampling_announced is not None:
-                    output.append(f"Time to sampling announcement: {self._log_sampling_announced:.3f}s\n")
-                for name, duration in self._log_phase_totals.items():
-                    output.append(f"{name:<44} {duration:9.3f}s\n")
-                output.append(f"{'Total job time (logger)':<44} {elapsed:9.3f}s\n")
-                output.append("Stage durations are intervals between observed worker messages; unreported work is included in the preceding stage.\n")
-            if output:
-                with Path(path).open('a', encoding='utf-8', errors='replace') as f:
-                    f.writelines(output)
+            with Path(path).open('a', encoding='utf-8', errors='replace') as f:
+                f.write(text)
         except Exception:
-            # Logging must never interrupt inference or queue processing.
             pass
 
     def append_log(self, text):
-        # Disk logging is handled separately before filtering; only presentation
-        # is coalesced/capped. Bound pending data even if the event loop is busy.
-        self._log_pending = (self._log_pending + text)[-512000:]
-        if not self._log_flush_timer.isActive():
-            self._log_flush_timer.start()
-
-    def _clear_gui_log(self):
-        self._log_flush_timer.stop()
-        self._log_pending = ''
-        self.log.clear()
-
-    def _flush_gui_log(self):
-        image_text, self._image_log_pending = self._image_log_pending, ''
-        if image_text and getattr(self, 'image_widget', None) is not None:
-            image_log = self.image_widget.logs
-            image_log.setMaximumBlockCount(2000)
-            cursor = QTextCursor(image_log.document())
-            cursor.movePosition(QTextCursor.MoveOperation.End)
-            cursor.insertText(image_text)
-        text, self._log_pending = self._log_pending, ''
-        if not text:
-            return
-        bar = self.log.verticalScrollBar()
-        follow = bar.value() >= bar.maximum() - 2
-        cursor = QTextCursor(self.log.document())
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        cursor.insertText(text)
-        if follow:
-            bar.setValue(bar.maximum())
+        self.log.moveCursor(QTextCursor.MoveOperation.End); self.log.insertPlainText(text); self.log.moveCursor(QTextCursor.MoveOperation.End)
 
     def _process_output(self):
         if not self.proc: return
@@ -7064,45 +3747,11 @@ class MainWindow(QMainWindow):
         self._write_job_log_file(text)
         job = self._job_by_id(self.current_job_id) if self.current_job_id else None
         if job:
-            if job.get("job_type") == "h3_image" and getattr(self, "image_widget", None) is not None:
-                self._image_log_pending = (self._image_log_pending + text)[-512000:]
-                if not self._log_flush_timer.isActive():
-                    self._log_flush_timer.start()
             job["log_tail"] = (job.get("log_tail", "") + text)[-24000:]
             for raw in text.replace("\r", "\n").splitlines():
                 line = raw.strip()
                 if not line: continue
-                if job.get("job_type") == "h3_image" and line.startswith("IMAGE_STAGE "):
-                    job["phase"] = line[len("IMAGE_STAGE "):][:80]
-                    job["progress"] = None
-                    continue
-                if line.startswith("RELAY_TOTAL_PROGRESS "):
-                    pm = re.match(r"RELAY_TOTAL_PROGRESS (.+?) \| (\d{1,3})% \| (\d+)\s*/\s*(\d+)", line)
-                    if pm:
-                        job["progress"] = int(pm.group(2))
-                        job["phase"] = pm.group(1)
-                        job["step_now"] = int(pm.group(3))
-                        job["step_total"] = int(pm.group(4))
-                    continue
-                if line.startswith("RELAY_PROGRESS "):
-                    # Per-segment Wan/Flash counters still appear in the log,
-                    # but must never reset the whole-video HUD to 0%.
-                    continue
-                if line.startswith("RELAY_STAGE "):
-                    # Keep the aggregate job progress while backend stages change.
-                    if job.get("job_type") != "relayvsr":
-                        job["phase"] = line[len("RELAY_STAGE "):][:80]
-                        job["progress"] = None
-                    continue
-                if job.get("job_type") == "beatsyncfx" and line.startswith("BEATSYNC_PROGRESS "):
-                    try:
-                        job["progress"] = max(0, min(100, int(line.split()[1])))
-                        job["phase"] = "Rendering effects"
-                    except (ValueError, IndexError):
-                        pass
-                    continue
-                m = (None if job.get("job_type") == "relayvsr" else
-                     re.search(r"(?:^|\s)(\d{1,3})%\|", line))
+                m = re.search(r"(?:^|\s)(\d{1,3})%\|", line)
                 if m:
                     job["progress"] = max(0,min(100,int(m.group(1)))); job["phase"] = "Sampling"
                     sm = re.search(r"(?:^|\s)(\d+)\s*/\s*(\d+)(?:\s|\[|$)", line)
@@ -7120,7 +3769,9 @@ class MainWindow(QMainWindow):
                     job["phase"] = line[:80]
                     job["step_now"] = None
                     job["step_total"] = None
-            self._checkpoint_queue_progress()
+            self._save_queue_state()
+            if isinstance(getattr(self, "system_hud", None), SystemHud):
+                self.system_hud.refresh()
         if self.extended_logging.isChecked():
             self.append_log(text)
             return
@@ -7134,16 +3785,23 @@ class MainWindow(QMainWindow):
             "Sampling stage complete", "Ref2VA sampling stage complete", "Sampling process",
             "Starting VAE", "Decoding video", "Video decode stage complete",
             "Decoding audio", "Audio decode stage complete", "Muxing ",
-            "Saved ", "Glue results", "video-only fallback", "LoRA ", "VRAM Manager", "[VRAM-MGR]", "ERROR", "FAILED", "WARNING",
-            "Traceback", "Exception", "VALIDATION", "RELAY_PROGRESS", "RELAY_STAGE", "[RELAY-NATIVE]",
+            "Saved ", "Glue results", "video-only fallback", "LoRA ", "ERROR", "FAILED", "WARNING",
+            "Traceback", "Exception", "VALIDATION",
+        )
+        # Extended logging OFF should be a clean user-facing generation log.
+        # These prefixes are diagnostics only and must never leak into normal mode,
+        # even when a diagnostic line also contains a whitelisted word such as
+        # "Loading" or "Sampling".
+        diagnostic_prefixes = (
+            "[VRAM-MGR]", "[VRAM-AUTO]", "VRAM Manager ",
+            "[MEM]", "[WDDM", "[PEAK]", "[TRACE]",
+            "[SPECTRUM]", "[MODEL]",
         )
         for raw in text.replace("\r", "\n").splitlines():
             line = raw.strip()
             if not line:
                 continue
-            # Native ComfyUI diagnostic stream is deliberately extended-only.
-            # Normal mode displays RELAY_STAGE / RELAY_PROGRESS instead.
-            if line.startswith("[RELAY_DETAIL]"):
+            if line.startswith(diagnostic_prefixes):
                 continue
             low = line.lower()
             # tqdm/Comfy sampler progress, e.g. 40%|...| 6/15 [..]
@@ -7151,6 +3809,228 @@ class MainWindow(QMainWindow):
             if progress or any(t.lower() in low for t in tokens):
                 keep.append(line)
         if keep: self.append_log("\n".join(keep) + "\n")
+
+    def settings_dict(self):
+        return {
+            "taomate_enabled": self.taomate_enabled.isChecked(), "taomate_scale": self.taomate_scale.currentData(), "inference_engine": self.inference_engine.currentIndex(), "tela_spark": self.tela_spark.isChecked(),
+            "mode": self.mode.currentIndex(), "aspect": self.aspect.currentText(), "resolution": self.res_class.currentText(), "widescreen_quality": self.widescreen_quality.currentText(), "lanczos_scale_2x": False, "frames": self._frame_count(), "experimental_long_duration": self.experimental_long_duration.isChecked(),
+            "steps": self.steps.value(), "seed": self.seed.value(), "prompt": self.prompt.toPlainText(), "first": self.first.path(), "last": self.last.path(),
+            "continue_video": self.continue_video.path(), "continue_context_frames": int(self.continue_context.currentData() or 39),
+            "glue_results": self.glue_results.isChecked(), "continue_last_result": self.continue_last_result.isChecked(),
+            "continue_audio_memory": self.continue_audio_memory.isChecked(),
+            "ref_size": self.ref_size.currentText(), "ref_remove_backgrounds": self.ref_remove_backgrounds.isChecked(), "ref_images": self.ref_images.paths(), "ref_videos": self.ref_videos.paths(), "ref_audios": self.ref_audios.paths(),
+            "refpacks": self.refpacks.paths(), "refpack_auto_outfit": self.refpack_auto_outfit.isChecked(), "refpack_raw": self.refpack_raw.isChecked(),
+            "refmods": self.refmods.paths(), "refmod_qwen_vision": self.refmod_qwen_vision.isChecked(), "t2va_use_refmods": self.t2va_use_refmods.isChecked(),
+            "lock_source_audio": self.lock_source_audio.isChecked(),
+            "ref_audio_subjects": [int(combo.currentData() or 0) for combo in self.ref_audio_subjects],
+            "cfg": self.cfg.value(), "shift": self.shift.value(), "audio_shift": self.audio_shift.value(), "sampler": self.sampler.currentText(), "scheduler": self.scheduler.currentText(),
+            "output_folder": self.output_folder.path(), "output_name": self.output_name.text().strip(), "extended_logging": self.extended_logging.isChecked(), "tile_debugging": self.tile_debugging.isChecked(),
+            "system_hud": False if self._embedded else self.system_hud_toggle.isChecked(),
+            "auto_update_enabled": self.auto_update_enabled.isChecked(),
+            "font_size_pt": (10 if self._embedded else int(self.font_size_slider.value())) if hasattr(self, "font_size_slider") else int(self._font_size_pt),
+            "play_result_finished": self.play_result_finished.isChecked(),
+            "play_result_queue_player": self.play_result_queue_player.isChecked(),
+            "spectrum_enabled": self.spectrum_enabled.isChecked(),
+            "sage_attention_enabled": self.sage_attention_enabled.isChecked(),
+            "sol_attention_enabled": self.sol_attention_enabled.isChecked(),
+            "sla_attention_enabled": self.sla_attention_enabled.isChecked(),
+            "comfy_kitchen_enabled": self.comfy_kitchen_enabled.isChecked(),
+            "use_hybrid_model": self.use_hybrid_model.isChecked(),
+            "hybrid_model": self.hybrid_model.path(),
+            "vram_manager_enabled": self.vram_manager_enabled.isChecked(), "vram_manager_auto_bypass": self.vram_manager_auto_bypass.isChecked(), "vram_residency_engine": self.vram_residency_engine.currentData(), "vram_runtime_free_gb": self.vram_runtime_free.value(),
+            "vram_text_headroom_gb": self.vram_text_headroom.value(), "vram_diffusion_headroom_gb": self.vram_diffusion_headroom.value(),
+            "vram_offload_chunk_mb": self.vram_offload_chunk.value(), "vram_max_resident_weights_gb": self.vram_max_weights.value(),
+            "vram_residency_fill": self.vram_residency_fill.isChecked(), "vram_residency_target_free_gb": self.vram_residency_target_free.value(),
+            "vram_residency_warmup_blocks": self.vram_residency_warmup.value(), "vram_residency_refill_interval": self.vram_residency_refill_interval.value(),
+            "vram_block_check_interval": self.vram_block_interval.value(), "vram_async_streams": self.vram_async_streams.value(),
+            "vram_video_vae_reserve_gb": self.vram_video_vae_reserve.value(), "vram_audio_vae_reserve_gb": self.vram_audio_vae_reserve.value(),
+            "vram_video_vae_tile_size": self.vram_video_vae_tile_size.value(), "vram_video_vae_tile_overlap": self.vram_video_vae_tile_overlap.value(),
+            "fl2va_model": self.fl2va_model.path(), "ref2va_model": self.ref2va_model.path(), "text_encoder_model": self.text_encoder_model.path(),
+            "video_vae_model": self.video_vae_model.path(), "audio_vae_model": self.audio_vae_model.path(),
+            "loras": [{"path": row.path(), "strength": strength.value()} for row, strength in self.lora_rows],
+        }
+
+    def apply_settings(self, d, *, strict=False):
+        try:
+            self.inference_engine.setCurrentIndex(1 if d.get("inference_engine", 0)==1 else 0)
+            self.tela_spark.setChecked(bool(d.get("tela_spark",True)))
+            self.mode.setCurrentIndex(int(d.get("mode", 0))); self.aspect.setCurrentText(d.get("aspect", "16:9"))
+            saved_res = str(d.get("resolution", DEFAULT_RESOLUTION))
+            saved_res = {"Low / test": "576 × 320", "480p": "832 × 480", "768p": "1344 × 768", "1080p": "1920 × 1088"}.get(saved_res, saved_res)
+            if saved_res in RESOLUTION_PRESETS: self.res_class.setCurrentText(saved_res)
+            else: self.res_class.setCurrentText(DEFAULT_RESOLUTION)
+            self.widescreen_quality.setCurrentText(d.get("widescreen_quality", "Medium — 1344 × 576") if d.get("widescreen_quality") in WIDESCREEN_21_9_PRESETS else "Medium — 1344 × 576")
+            self.taomate_scale.blockSignals(True)
+            self.taomate_scale.setCurrentIndex(max(0,self.taomate_scale.findData(d.get("taomate_scale",2))))
+            self.taomate_scale.blockSignals(False)
+            self.taomate_enabled.blockSignals(True)
+            self.taomate_enabled.setChecked(bool(d.get("taomate_enabled",False)))
+            self.taomate_enabled.blockSignals(False)
+            self._sync_taomate()
+            self.experimental_long_duration.setChecked(bool(d.get("experimental_long_duration", False)))
+            self._sync_long_duration_mode(self.experimental_long_duration.isChecked())
+            self._set_frame_count(d.get("frames", 362))
+            self.steps.setValue(int(d.get("steps", 15))); self.seed.setValue(int(d.get("seed", -1))); self.prompt.setPlainText(d.get("prompt", "")); self.first.edit.setText(d.get("first", "")); self.last.edit.setText(d.get("last", "")); self.continue_video.edit.setText(d.get("continue_video", ""))
+            ctx=int(d.get("continue_context_frames",39)); idx=self.continue_context.findData(ctx); self.continue_context.setCurrentIndex(idx if idx >= 0 else 1)
+            self.glue_results.setChecked(bool(d.get("glue_results", False))); self.continue_last_result.setChecked(bool(d.get("continue_last_result", False))); self.continue_audio_memory.setChecked(bool(d.get("continue_audio_memory", False))); self._sync_continue_video_options()
+            self.ref_size.setCurrentText(d.get("ref_size", "match")); self.ref_remove_backgrounds.setChecked(bool(d.get("ref_remove_backgrounds", True))); self.ref_images.set_paths(d.get("ref_images", [])); self.ref_videos.set_paths(d.get("ref_videos", [])); self.ref_audios.set_paths(d.get("ref_audios", []))
+            self.refpacks.set_paths(d.get("refpacks", [])); self.refpack_auto_outfit.setChecked(bool(d.get("refpack_auto_outfit", True))); self.refpack_raw.setChecked(bool(d.get("refpack_raw", False)))
+            self.refmods.set_paths(d.get("refmods", [])); self.refmod_qwen_vision.setChecked(bool(d.get("refmod_qwen_vision", False))); self.t2va_use_refmods.setChecked(bool(d.get("t2va_use_refmods", False)))
+            self.lock_source_audio.setChecked(bool(d.get("lock_source_audio", False)))
+            saved_voice_subjects = d.get("ref_audio_subjects", []) or []
+            for i, combo in enumerate(self.ref_audio_subjects):
+                subject_n = int(saved_voice_subjects[i]) if i < len(saved_voice_subjects) else 0
+                idx = combo.findData(subject_n)
+                combo.setCurrentIndex(idx if idx >= 0 else 0)
+            self.cfg.setValue(float(d.get("cfg", 1.0))); self.shift.setValue(float(d.get("shift", 12))); self.audio_shift.setValue(float(d.get("audio_shift", 3))); self.sampler.setCurrentText(d.get("sampler", "euler")); self.scheduler.setCurrentText(d.get("scheduler", "simple"))
+            # Backward compatibility with the first GUI patch's single output field.
+            old_output = d.get("output", "")
+            if old_output and not d.get("output_folder") and not d.get("output_name"):
+                op = Path(old_output); self.output_folder.edit.setText(str(op.parent)); self.output_name.setText(op.name)
+            else:
+                self.output_folder.edit.setText(d.get("output_folder", "")); self.output_name.setText(d.get("output_name", ""))
+            self.extended_logging.setChecked(bool(d.get("extended_logging", False)))
+            self.tile_debugging.setChecked(bool(d.get("tile_debugging", False)))
+            self.system_hud_toggle.setChecked(False if self._embedded else bool(d.get("system_hud", True)))
+            self.auto_update_enabled.setChecked(False)
+            # In embedded/FrameVision mode the MiniMax font-size control is
+            # intentionally disabled and hidden, so do not restore a standalone
+            # font override from settings.
+            saved_font = 10 if self._embedded else max(5, min(15, int(d.get("font_size_pt", 10))))
+            self.font_size_slider.blockSignals(True)
+            self.font_size_slider.setValue(saved_font)
+            self.font_size_slider.blockSignals(False)
+            self._font_size_pt = saved_font
+            self._update_font_size_label(saved_font)
+            self._apply_style()
+            self.play_result_finished.setChecked(bool(d.get("play_result_finished", False)))
+            self.play_result_queue_player.setChecked(False if self._framevision_queue_mode() else bool(d.get("play_result_queue_player", False)))
+            self._sync_queue_preview_setting_visibility()
+            self.spectrum_enabled.setChecked(bool(d.get("spectrum_enabled", False)))
+            self.sage_attention_enabled.setChecked(bool(d.get("sage_attention_enabled", False)))
+            self.sol_attention_enabled.setChecked(bool(d.get("sol_attention_enabled", False)))
+            self.sla_attention_enabled.setChecked(bool(d.get("sla_attention_enabled", False)))
+            self.comfy_kitchen_enabled.setChecked(bool(d.get("comfy_kitchen_enabled", True)))
+            self.use_hybrid_model.setChecked(bool(d.get("use_hybrid_model", False)))
+            self.hybrid_model.edit.setText(d.get("hybrid_model", ""))
+            self._sync_hybrid_model_controls(self.use_hybrid_model.isChecked())
+            self._set_system_hud_visible(False if self._embedded else self.system_hud_toggle.isChecked())
+            self._set_framevision_queue_mode(self._framevision_queue_mode())
+            self.vram_manager_enabled.setChecked(bool(d.get("vram_manager_enabled", True)))
+            self.vram_manager_auto_bypass.setChecked(bool(d.get("vram_manager_auto_bypass", True)))
+            engine = str(d.get("vram_residency_engine", "static")).lower()
+            idx = self.vram_residency_engine.findData(engine)
+            self.vram_residency_engine.setCurrentIndex(idx if idx >= 0 else 0)
+            self.vram_runtime_free.setValue(float(d.get("vram_runtime_free_gb", 0.50)))
+            self.vram_text_headroom.setValue(float(d.get("vram_text_headroom_gb", 1.0)))
+            self.vram_diffusion_headroom.setValue(float(d.get("vram_diffusion_headroom_gb", 1.0)))
+            self.vram_offload_chunk.setValue(int(d.get("vram_offload_chunk_mb", 512)))
+            self.vram_max_weights.setValue(float(d.get("vram_max_resident_weights_gb", 0.0)))
+            self.vram_residency_fill.setChecked(bool(d.get("vram_residency_fill", False)))
+            self.vram_residency_target_free.setValue(float(d.get("vram_residency_target_free_gb", 0.50)))
+            self.vram_residency_warmup.setValue(int(d.get("vram_residency_warmup_blocks", 2)))
+            self.vram_residency_refill_interval.setValue(int(d.get("vram_residency_refill_interval", 1)))
+            self.vram_block_interval.setValue(int(d.get("vram_block_check_interval", 1)))
+            self.vram_async_streams.setValue(int(d.get("vram_async_streams", 2)))
+            self.vram_video_vae_reserve.setValue(float(d.get("vram_video_vae_reserve_gb", 2.0)))
+            self.vram_audio_vae_reserve.setValue(float(d.get("vram_audio_vae_reserve_gb", 1.0)))
+            self.vram_video_vae_tile_size.setValue(int(d.get("vram_video_vae_tile_size", 256)))
+            self.vram_video_vae_tile_overlap.setValue(int(d.get("vram_video_vae_tile_overlap", 64)))
+            self.fl2va_model.edit.setText(d.get("fl2va_model", "")); self.ref2va_model.edit.setText(d.get("ref2va_model", "")); self.text_encoder_model.edit.setText(d.get("text_encoder_model", "")); self.video_vae_model.edit.setText(d.get("video_vae_model", "")); self.audio_vae_model.edit.setText(d.get("audio_vae_model", ""))
+            saved_loras = d.get("loras", []) or []
+            for i, (row, strength) in enumerate(self.lora_rows):
+                item = saved_loras[i] if i < len(saved_loras) and isinstance(saved_loras[i], dict) else {}
+                row.edit.setText(str(item.get("path", ""))); strength.setValue(float(item.get("strength", 1.0)))
+        except Exception as e:
+            self.append_log(f"Preset warning: {e}\n")
+            if strict: raise
+        self._sync_resolution(); self._sync_mode()
+
+    def save_last(self):
+        if getattr(self, "_batch_submitting", False): return
+        PRESET_DIR.mkdir(parents=True, exist_ok=True); (PRESET_DIR / "minimax_h3_gui_last.json").write_text(json.dumps(self.settings_dict(), indent=2), encoding="utf-8")
+
+    def _connect_acceleration_persistence(self):
+        # FrameVision can recreate the embedded MiniMax helper without the standalone
+        # window receiving closeEvent().  Persist these frequently changed acceleration
+        # toggles at the moment the user changes them so they survive helper recreation
+        # and application restart just like the dedicated LoRA state does.
+        self.sage_attention_enabled.toggled.connect(self.save_last)
+        self.sol_attention_enabled.toggled.connect(self.save_last)
+        self.sla_attention_enabled.toggled.connect(self.save_last)
+        self.comfy_kitchen_enabled.toggled.connect(self.save_last)
+        self.inference_engine.currentIndexChanged.connect(self.save_last)
+        self.tela_spark.toggled.connect(self.save_last)
+        self.taomate_scale.currentIndexChanged.connect(self.save_last)
+
+    def load_last(self):
+        p = PRESET_DIR / "minimax_h3_gui_last.json"
+        if p.is_file():
+            try: self.apply_settings(json.loads(p.read_text(encoding="utf-8")))
+            except Exception: pass
+    def save_named(self):
+        name = self.preset_name.text().strip()
+        if not name: QMessageBox.information(self, "Preset", "Enter a preset name first."); return
+        safe = ''.join(c if c.isalnum() or c in '-_ .' else '_' for c in name).strip().replace(' ', '_')
+        PRESET_DIR.mkdir(parents=True, exist_ok=True); p = PRESET_DIR / f"minimax_h3_{safe}.json"; p.write_text(json.dumps(self.settings_dict(), indent=2), encoding="utf-8"); self.status.setText(f"Saved {p.name}")
+    def load_named(self):
+        PRESET_DIR.mkdir(parents=True, exist_ok=True); p, _ = QFileDialog.getOpenFileName(self, "Load preset", str(PRESET_DIR), "JSON (*.json)")
+        if p: self.apply_settings(json.loads(Path(p).read_text(encoding="utf-8")))
+    def safe_preset(self):
+        self.mode.setCurrentIndex(0); self.res_class.setCurrentText("576 × 320"); self.aspect.setCurrentText("16:9"); self._set_frame_count(124); self.steps.setValue(10); self.cfg.setValue(1.0); self.shift.setValue(12); self.audio_shift.setValue(3); self.sampler.setCurrentText("euler"); self.scheduler.setCurrentText("simple")
+
+    def _lora_state_dict(self):
+        return {
+            "version": 1,
+            "loras": [
+                {"path": row.path(), "strength": float(strength.value())}
+                for row, strength in self.lora_rows
+            ],
+        }
+
+    def _save_lora_state(self, *args):
+        if getattr(self, "_batch_submitting", False): return
+        try:
+            PRESET_DIR.mkdir(parents=True, exist_ok=True)
+            LORA_STATE_FILE.write_text(json.dumps(self._lora_state_dict(), indent=2), encoding="utf-8")
+        except Exception as exc:
+            if hasattr(self, "log"):
+                self.append_log(f"LoRA settings save warning: {exc}\n")
+
+    def _load_lora_state(self):
+        # Dedicated LoRA persistence is deliberately loaded after the normal
+        # GUI settings so embedded FrameVision helper recreation cannot clear it.
+        if not LORA_STATE_FILE.is_file():
+            # Migrate the LoRA values already restored by the legacy all-settings file.
+            if any(row.path() for row, _strength in self.lora_rows):
+                self._save_lora_state()
+            return
+        try:
+            data = json.loads(LORA_STATE_FILE.read_text(encoding="utf-8"))
+            saved_loras = data.get("loras", []) if isinstance(data, dict) else []
+            for i, (row, strength) in enumerate(self.lora_rows):
+                item = saved_loras[i] if i < len(saved_loras) and isinstance(saved_loras[i], dict) else {}
+                row.edit.setText(str(item.get("path", "")))
+                strength.setValue(float(item.get("strength", 1.0)))
+        except Exception as exc:
+            if hasattr(self, "log"):
+                self.append_log(f"LoRA settings load warning: {exc}\n")
+
+    def _connect_lora_persistence(self):
+        # Save immediately on every LoRA edit.  FrameVision may destroy/recreate
+        # the embedded helper without delivering this window a normal closeEvent.
+        for row, strength in self.lora_rows:
+            row.edit.textChanged.connect(self._save_lora_state)
+            strength.valueChanged.connect(self._save_lora_state)
+
+    def lora_args(self):
+        args = []
+        for row, strength in self.lora_rows:
+            path = row.path()
+            value = float(strength.value())
+            if path and value != 0.0:
+                args += ["--lora", path, "--lora-strength", str(value)]
+        return args
 
     def _aria2c_ready(self):
         try:
@@ -7224,6 +4104,8 @@ class MainWindow(QMainWindow):
         self._aria2_bootstrap_running = False
         pending = self._aria2_pending_checkpoint_request
         self._aria2_pending_checkpoint_request = None
+        if self._closing:
+            return
         if ok:
             self.append_log(f"[CHECKPOINT] aria2c ready: {ARIA2C}\n")
             if pending:
@@ -7238,135 +4120,19 @@ class MainWindow(QMainWindow):
                 "Could not automatically prepare aria2c.exe.\n\n" + message,
             )
 
-    def _plato_existing_selected(self, path):
-        from runtime.platos_key.config import donor_size, adapter_path, TOKENIZER_DIR, TOKENIZER_FILES
-        size = donor_size(path)
-        if not size or not Path(path).is_file():
-            return
-        proc = getattr(self, "_plato_download_proc", None)
-        if proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
-            return
-        from runtime.platos_key.config import missing_dependencies, selected_variant, VARIANT_LABELS
-        missing = [p.name for p in missing_dependencies(size)]
-        if not missing:
-            self.plato_encoder_status.setText(f"Qwen3.5 {size} + {VARIANT_LABELS[selected_variant(size)]}: local dependencies present.")
-            self.save_last()
-            return
-        if QMessageBox.question(self, "Prepare Plato's Key", "Reuse the selected checkpoint in place and download only missing dependencies?\n\n" + "\n".join(missing)) == QMessageBox.StandardButton.Yes:
-            self._start_plato_download(size, Path(path), existing=True)
-        else:
-            self.plato_encoder_status.setText("Missing Plato dependencies. Use Prepare / download before generation.")
-
-    def select_plato_encoder(self):
-        from runtime.platos_key.config import donor_path, donor_size, BASE
-        proc = getattr(self, "_plato_download_proc", None)
-        if proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
-            QMessageBox.information(self, "Plato's Key", "A download is already running.")
-            return
-        choices = ["Prepare currently selected checkpoint", "Select existing Qwen3.5 checkpoint", "Download new Qwen3.5 checkpoint", "Choose / update Plato adapter", "Native Qwen3-VL 32B (auto-scan)"]
-        choice, ok = QInputDialog.getItem(self, "Video text encoder", "Choose action:", choices, 0, False)
-        if not ok:
-            return
-        if choice == choices[-1]:
-            self.text_encoder_model.edit.clear(); self.save_last()
-            self.plato_encoder_status.setText("Native encoder auto-scan selected.")
-            return
-        if choice == "Choose / update Plato adapter":
-            self._choose_plato_adapter(); return
-        if choice in choices[:2]:
-            path = self.text_encoder_model.path()
-            if choice == choices[1]:
-                path, _ = QFileDialog.getOpenFileName(self, "Select existing Qwen3.5 BF16 checkpoint", _dialog_start_dir("models", path, ROOT / "models"), MODEL_FILTER)
-                if not path: return
-            if not donor_size(path) or not Path(path).is_file():
-                QMessageBox.warning(self, "Plato's Key", "Select an existing supported Qwen3.5 2B, 4B or 9B BF16 checkpoint file.")
-                return
-            self.text_encoder_model.edit.setText(path)
-            self._plato_existing_selected(path)
-            return
-        sizes = ["2b", "4b", "9b"]
-        size, ok = QInputDialog.getItem(self, "Download Qwen3.5", "Encoder size (BF16):", sizes, 0, False)
-        if not ok: return
-        folder = QFileDialog.getExistingDirectory(self, "Choose checkpoint storage folder", _dialog_start_dir("models", self.text_encoder_model.path(), ROOT / "models"))
-        if not folder: return
-        target = Path(folder) / donor_path(size).name
-        if target.is_file():
-            self.text_encoder_model.edit.setText(str(target)); self._plato_existing_selected(str(target)); return
-        if QMessageBox.question(self, "Download Plato's Key", f"Download checkpoint to {target} and prepare missing dependencies?") != QMessageBox.StandardButton.Yes:
-            return
-        self._start_plato_download(size, target, existing=False)
-
-    def _choose_plato_adapter(self):
-        from runtime.platos_key.config import donor_size, selected_variant, variants, VARIANT_LABELS
-        path = self.text_encoder_model.path()
-        size = donor_size(path)
-        if not size or not Path(path).is_file():
-            QMessageBox.information(self, "Plato's Key", "Select an existing Qwen3.5 BF16 checkpoint first.")
-            return
-        if any(j.get("state") not in ("finished", "failed", "cancelled") for j in self.queue_jobs):
-            QMessageBox.information(self, "Plato's Key", "Finish or cancel all queued jobs before switching an adapter. Adapter selection is shared by jobs using this encoder size.")
-            return
-        available = list(variants(size))
-        labels = [VARIANT_LABELS[v] for v in available]
-        current = selected_variant(size)
-        chosen, ok = QInputDialog.getItem(self, "Plato's Key adapter", f"Qwen3.5 {size} — select adapter (existing checkpoint is reused):", labels, available.index(current), False)
-        if not ok:
-            return
-        variant = available[labels.index(chosen)]
-        self._start_plato_download(size, Path(path), existing=True, variant=variant)
-
-    def _start_plato_download(self, size, target, existing, variant=None):
-        proc = QProcess(self)
-        self._plato_download_proc = proc
-        self.plato_encoder_button.setEnabled(False)
-        self.text_encoder_model.setEnabled(False)
-        self.plato_encoder_status.setText(f"Preparing Qwen3.5 {size}; see log.")
-        proc.setWorkingDirectory(str(ROOT))
-        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        def read():
-            chunk = bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace")
-            if chunk: self.append_log(chunk)
-        def unlock():
-            self.plato_encoder_button.setEnabled(True)
-            self.text_encoder_model.setEnabled(True)
-        def finish(code, status):
-            read(); unlock()
-            if code != 0 or status != QProcess.ExitStatus.NormalExit:
-                self.plato_encoder_status.setText(f"Preparation failed (exit {code}); see log.")
-                return
-            self.text_encoder_model.edit.setText(str(target)); self.save_last()
-            from runtime.platos_key.config import selected_variant, VARIANT_LABELS
-            self.plato_encoder_status.setText(f"Selected Qwen3.5 {size} + {VARIANT_LABELS[selected_variant(size)]}.")
-        def failed(error):
-            if error == QProcess.ProcessError.FailedToStart:
-                unlock()
-                self.plato_encoder_status.setText("Could not start optional encoder downloader.")
-        proc.readyReadStandardOutput.connect(read)
-        proc.finished.connect(finish)
-        proc.errorOccurred.connect(failed)
-        args = ["-m", "runtime.platos_key.download", size, "--existing" if existing else "--destination", str(target if existing else target.parent)]
-        if variant is not None:
-            args += ["--variant", variant]
-        proc.start(str(PYTHON), args)
-
     def open_supported_checkpoint_browser(self):
-        # Start provisioning immediately on popup open. Usually this finishes while
-        # the Hugging Face checkpoint list is loading, so the downloader is ready
-        # before the user can make a selection.
-        self._ensure_aria2c_async()
-        if self._checkpoint_dialog is not None:
-            try:
-                self._checkpoint_dialog.close()
-            except RuntimeError:
-                pass
-        self._checkpoint_dialog = SupportedCheckpointDialog(self)
-        self._checkpoint_dialog.finished.connect(lambda *_: setattr(self, "_checkpoint_dialog", None))
+        if self._checkpoint_dialog is None:
+            self._checkpoint_dialog = SupportedCheckpointDialog(self)
         self._checkpoint_dialog.show()
         self._checkpoint_dialog.raise_()
         self._checkpoint_dialog.activateWindow()
+        if self._checkpoint_dialog.refresh_btn.isEnabled():
+            self._checkpoint_dialog.load_repository()
 
     def start_supported_checkpoint_downloads(self, requested):
-        if self._checkpoint_download_proc is not None:
+        if self._closing:
+            return False
+        if self._checkpoint_download_proc is not None or self._checkpoint_download_current is not None or self._checkpoint_download_queue or self._aria2_pending_checkpoint_request is not None:
             QMessageBox.information(
                 self,
                 "Checkpoint download",
@@ -7380,7 +4146,11 @@ class MainWindow(QMainWindow):
             self._ensure_aria2c_async(requested)
             return True
 
-        SUPPORTED_CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            SUPPORTED_CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, "Checkpoint downloader", str(exc))
+            return False
         queue = []
         skipped = []
         for info in requested:
@@ -7530,7 +4300,9 @@ class MainWindow(QMainWindow):
             self._checkpoint_download_read_output()
         info = self._checkpoint_download_current
         self._checkpoint_download_proc = None
-        if not info:
+        if proc is not None:
+            proc.deleteLater()
+        if self._closing or not info:
             return
 
         target = Path(info["target"])
@@ -7569,7 +4341,10 @@ class MainWindow(QMainWindow):
         if error != QProcess.ProcessError.FailedToStart:
             return
         info = self._checkpoint_download_current or {}
+        proc = self._checkpoint_download_proc
         self._checkpoint_download_proc = None
+        if proc is not None:
+            proc.deleteLater()
         self._checkpoint_download_current = None
         self._checkpoint_download_queue = []
         self._checkpoint_progress_timer.stop()
@@ -7590,305 +4365,325 @@ class MainWindow(QMainWindow):
             self.checkpoint_download_progress.setValue(0)
             self.checkpoint_download_progress.setFormat("%p%")
 
-    def _sync_hybrid_model_ui(self, enabled):
-        enabled = bool(enabled)
-        self.hybrid_model.setEnabled(enabled)
-        self.fl2va_model.setEnabled(not enabled)
-        self.ref2va_model.setEnabled(not enabled)
+    def _sync_hybrid_model_controls(self, enabled):
+        # Keep the saved FL2VA/Ref2VA locations visible, but make it clear they are ignored
+        # while the single hybrid diffusion checkpoint is active.
+        self.fl2va_model.setEnabled(not bool(enabled))
+        self.ref2va_model.setEnabled(not bool(enabled))
+        self.hybrid_model.setEnabled(bool(enabled))
 
-        # Hybrid checkpoints can need a little more transient CUDA workspace than
-        # the stock W4A8 models.  Do not let the aggressive 0.50 GB default carry
-        # over when Hybrid mode is enabled.  This only raises low values; a user
-        # who already selected a larger safety floor keeps that larger value.
-        if enabled and hasattr(self, "vram_runtime_free"):
-            if float(self.vram_runtime_free.value()) < 1.50:
-                self.vram_runtime_free.setValue(1.50)
+    def _find_hybrid_checkpoint(self):
+        """Return an explicit hybrid override first, otherwise auto-discover one."""
+        explicit = self.hybrid_model.path().strip()
+        if explicit:
+            candidate = Path(explicit).expanduser()
+            if candidate.is_file():
+                if candidate.suffix.lower() == ".safetensors":
+                    return str(candidate.resolve())
+                return ""
+            if candidate.is_dir():
+                matches = sorted(
+                    (p for p in candidate.rglob("*.safetensors") if "hybrid" in p.name.lower()),
+                    key=lambda p: (len(p.parts), p.name.lower(), str(p).lower()),
+                )
+                if matches:
+                    return str(matches[0].resolve())
+                return ""
 
-    def settings_dict(self):
-        return {
-            "generation_vsr_enabled": self.gen_vsr_toggle.isChecked(), "generation_vsr_scale": int(self.gen_vsr_scale.currentData() or 2),
-            "generation_vsr_engine": self.gen_vsr_engine.currentData(),
-            "mode": self.mode.currentIndex(), "aspect": self.aspect.currentText(), "resolution": self.res_class.currentText(), "widescreen_quality": self.widescreen_quality.currentText(), "frames": self._frame_count(), "experimental_long_duration": self.experimental_long_duration.isChecked(),
-            "steps": self.steps.value(), "seed": self.seed.value(), "prompt": self.prompt.toPlainText(), "first": self.first.path(), "last": self.last.path(),
-            "continue_video": "" if self.continue_last_result.isChecked() else self.continue_video.path(), "continue_context_frames": int(self.continue_context.currentData() or 90),
-            "glue_results": self.glue_results.isChecked(), "continue_last_result": self.continue_last_result.isChecked(),
-            "continue_audio_memory": self.continue_audio_memory.isChecked(), "latent_continuation": self.latent_continuation.isChecked(),
-            "combine_frames_latent": self.combine_frames_latent.isChecked(),
-            "refpacks": self.refpacks.paths(), "refpack_auto_outfit": self.refpack_auto_outfit.isChecked(), "refpack_raw": self.refpack_raw.isChecked(), "ref_size": self.ref_size.currentText(), "ref_images": self.ref_images.paths(), "ref_videos": self.ref_videos.paths(), "ref_audios": self.ref_audios.paths(), "refmods": self.refmods.paths(), "refmod_qwen_vision": self.refmod_qwen_vision.isChecked(), "t2va_use_refmods": self.t2va_use_refmods.isChecked(), "lock_source_audio": self.lock_source_audio.isChecked(),
-            "cfg": self.cfg.value(), "shift": self.shift.value(), "audio_shift": self.audio_shift.value(), "sampler": self.sampler.currentText(), "scheduler": self.scheduler.currentText(),
-            "output_folder": self.output_folder.path(), "output_name": self.output_name.text().strip(), "extended_logging": self.extended_logging.isChecked(), "tile_debugging": self.tile_debugging.isChecked(),
-            "system_hud": self.system_hud_toggle.isChecked(),
-            "preview_global": True,
-            "preview_global_width": int(getattr(self, "_global_preview_width", 520) or 520),
-            "preview_in_main_tab": True,
-            "auto_update_enabled": self.auto_update_enabled.isChecked(),
-            "font_size_pt": int(self.font_size_slider.value()) if hasattr(self, "font_size_slider") else int(self._font_size_pt),
-            "play_result_finished": self.play_result_finished.isChecked(),
-            "play_result_queue_player": True,
-            "spectrum_enabled": self.spectrum_enabled.isChecked(),
-            "sage_attention_enabled": self.sage_attention_enabled.isChecked(),
-            "sol_attention_enabled": self.sol_attention_enabled.isChecked(),
-            "sla_attention_enabled": self.sla_attention_enabled.isChecked(),
-            "vram_manager_enabled": self.vram_manager_enabled.isChecked(), "vram_manager_auto_bypass": self.vram_manager_auto_bypass.isChecked(), "vram_residency_engine": self.vram_residency_engine.currentData(), "vram_runtime_free_gb": self.vram_runtime_free.value(),
-            "vram_text_headroom_gb": self.vram_text_headroom.value(), "vram_diffusion_headroom_gb": self.vram_diffusion_headroom.value(),
-            "vram_offload_chunk_mb": self.vram_offload_chunk.value(), "vram_max_resident_weights_gb": self.vram_max_weights.value(),
-            "vram_residency_fill": self.vram_residency_fill.isChecked(), "vram_residency_target_free_gb": self.vram_residency_target_free.value(),
-            "vram_residency_warmup_blocks": self.vram_residency_warmup.value(), "vram_residency_refill_interval": self.vram_residency_refill_interval.value(),
-            "vram_block_check_interval": self.vram_block_interval.value(), "vram_async_streams": self.vram_async_streams.value(),
-            "vram_video_vae_reserve_gb": self.vram_video_vae_reserve.value(), "vram_audio_vae_reserve_gb": self.vram_audio_vae_reserve.value(),
-            "vram_video_vae_tile_size": self.vram_video_vae_tile_size.value(), "vram_video_vae_tile_overlap": self.vram_video_vae_tile_overlap.value(),
-            "use_hybrid_model": self.use_hybrid_model.isChecked(), "hybrid_model": self.hybrid_model.path(),
-            "fl2va_model": self.fl2va_model.path(), "ref2va_model": self.ref2va_model.path(), "text_encoder_model": self.text_encoder_model.path(),
-            "video_vae_model": self.video_vae_model.path(), "audio_vae_model": self.audio_vae_model.path(),
-            "loras": [{"path": row.path(), "strength": strength.value()} for row, strength in self.lora_rows],
-        }
-
-    def apply_settings(self, d):
-        try:
-            self.gen_vsr_toggle.setChecked(bool(d.get("generation_vsr_enabled", False)))
-            engine_idx = self.gen_vsr_engine.findData(d.get("generation_vsr_engine", "nvidia_vsr"))
-            self.gen_vsr_engine.setCurrentIndex(max(0, engine_idx))
-            scale_idx = self.gen_vsr_scale.findData(int(d.get("generation_vsr_scale", 2)))
-            self.gen_vsr_scale.setCurrentIndex(max(0, scale_idx))
-            self.mode.setCurrentIndex(int(d.get("mode", 0))); self.aspect.setCurrentText(d.get("aspect", "16:9"))
-            saved_res = str(d.get("resolution", DEFAULT_RESOLUTION))
-            saved_res = {"Low / test": "576 × 320", "480p": "832 × 448", "832 × 480": "832 × 448", "768p": "1344 × 768", "1080p": "1920 × 1088"}.get(saved_res, saved_res)
-            if saved_res in RESOLUTION_PRESETS: self.res_class.setCurrentText(saved_res)
-            else: self.res_class.setCurrentText(DEFAULT_RESOLUTION)
-            saved_wide = str(d.get("widescreen_quality", "Medium — 1344 × 576"))
-            if saved_wide in WIDESCREEN_21_9_PRESETS: self.widescreen_quality.setCurrentText(saved_wide)
-            else: self.widescreen_quality.setCurrentText("Medium — 1344 × 576")
-            self.experimental_long_duration.setChecked(bool(d.get("experimental_long_duration", False)))
-            self._sync_long_duration_mode(self.experimental_long_duration.isChecked())
-            self._set_frame_count(d.get("frames", 362))
-            self.steps.setValue(int(d.get("steps", 15))); self.seed.setValue(int(d.get("seed", -1))); self.prompt.setPlainText(d.get("prompt", "")); self.first.edit.setText(d.get("first", "")); self.last.edit.setText(d.get("last", ""))
-            continue_last_setting = bool(d.get("continue_last_result", False))
-            # Set the dependency toggle BEFORE restoring a manual Continue-video path.
-            # If the GUI was previously left on "Continue last result", its change
-            # handler deliberately clears the manual path. Restoring the path first
-            # therefore made Timeline regenerate jobs lose their previous-clip source
-            # and fail FL2VA validation with "Visual input required". Establish the
-            # toggle state first, then restore the mutually exclusive manual source.
-            self.continue_last_result.setChecked(continue_last_setting)
-            self.continue_video.edit.setText("" if continue_last_setting else d.get("continue_video", ""))
-            ctx=int(d.get("continue_context_frames",90)); idx=self.continue_context.findData(ctx); self.continue_context.setCurrentIndex(idx if idx >= 0 else 4)
-            self.glue_results.setChecked(bool(d.get("glue_results", False))); self.continue_audio_memory.setChecked(bool(d.get("continue_audio_memory", False))); self.latent_continuation.setChecked(bool(d.get("latent_continuation", False))); self.combine_frames_latent.setChecked(bool(d.get("combine_frames_latent", False))); self._sync_continue_video_options()
-            self.refpacks.set_paths(d.get("refpacks", [])); self.refpack_auto_outfit.setChecked(bool(d.get("refpack_auto_outfit", True))); self.refpack_raw.setChecked(bool(d.get("refpack_raw", False)))
-            self.ref_size.setCurrentText(d.get("ref_size", "match")); self.ref_images.set_paths(d.get("ref_images", [])); self.ref_videos.set_paths(d.get("ref_videos", [])); self.ref_audios.set_paths(d.get("ref_audios", [])); self.refmods.set_paths(d.get("refmods", [])); self.refmod_qwen_vision.setChecked(bool(d.get("refmod_qwen_vision", False))); self.t2va_use_refmods.setChecked(bool(d.get("t2va_use_refmods", False))); self.lock_source_audio.setChecked(bool(d.get("lock_source_audio", False)))
-            self.cfg.setValue(float(d.get("cfg", 1.0))); self.shift.setValue(float(d.get("shift", 12))); self.audio_shift.setValue(float(d.get("audio_shift", 3))); self.sampler.setCurrentText(d.get("sampler", "euler")); self.scheduler.setCurrentText(d.get("scheduler", "simple"))
-            # Backward compatibility with the first GUI patch's single output field.
-            old_output = d.get("output", "")
-            if old_output and not d.get("output_folder") and not d.get("output_name"):
-                op = Path(old_output); self.output_folder.edit.setText(str(op.parent)); self.output_name.setText(op.name)
-            else:
-                self.output_folder.edit.setText(d.get("output_folder", "")); self.output_name.setText(d.get("output_name", ""))
-            self.extended_logging.setChecked(bool(d.get("extended_logging", False)))
-            self.tile_debugging.setChecked(bool(d.get("tile_debugging", False)))
-            if not getattr(self, "_codex_automation", False):
-                self.system_hud_toggle.setChecked(bool(d.get("system_hud", True)))
-                self._global_preview_width = max(360, int(d.get("preview_global_width", 520) or 520))
-                self.preview_in_main_toggle.setChecked(True)
-                self.auto_update_enabled.setChecked(bool(d.get("auto_update_enabled", True)))
-                saved_font = max(5, min(15, int(d.get("font_size_pt", 10))))
-                self.font_size_slider.blockSignals(True)
-                self.font_size_slider.setValue(saved_font)
-                self.font_size_slider.blockSignals(False)
-                self._font_size_pt = saved_font
-                self._update_font_size_label(saved_font)
-                self._apply_style()
-                self._restore_tab_order(d.get("tab_order", []))
-                self.play_result_finished.setChecked(bool(d.get("play_result_finished", False)))
-                self.play_result_queue_player.setChecked(True)
-                self.play_result_queue_player.setVisible(False)
-            self.spectrum_enabled.setChecked(bool(d.get("spectrum_enabled", False)))
-            self.sage_attention_enabled.setChecked(bool(d.get("sage_attention_enabled", False)))
-            self.sol_attention_enabled.setChecked(bool(d.get("sol_attention_enabled", False)))
-            self.sla_attention_enabled.setChecked(bool(d.get("sla_attention_enabled", False)))
-            if not getattr(self, "_codex_automation", False):
-                self._set_system_hud_visible(self.system_hud_toggle.isChecked())
-                self._set_preview_in_main_tab(True)
-            self.vram_manager_enabled.setChecked(bool(d.get("vram_manager_enabled", True)))
-            self.vram_manager_auto_bypass.setChecked(bool(d.get("vram_manager_auto_bypass", True)))
-            engine = str(d.get("vram_residency_engine", "static")).lower()
-            idx = self.vram_residency_engine.findData(engine)
-            self.vram_residency_engine.setCurrentIndex(idx if idx >= 0 else 0)
-            self.vram_runtime_free.setValue(float(d.get("vram_runtime_free_gb", 0.50)))
-            self.vram_text_headroom.setValue(float(d.get("vram_text_headroom_gb", 1.0)))
-            self.vram_diffusion_headroom.setValue(float(d.get("vram_diffusion_headroom_gb", 1.0)))
-            self.vram_offload_chunk.setValue(int(d.get("vram_offload_chunk_mb", 512)))
-            self.vram_max_weights.setValue(float(d.get("vram_max_resident_weights_gb", 0.0)))
-            self.vram_residency_fill.setChecked(bool(d.get("vram_residency_fill", False)))
-            self.vram_residency_target_free.setValue(float(d.get("vram_residency_target_free_gb", 0.50)))
-            self.vram_residency_warmup.setValue(int(d.get("vram_residency_warmup_blocks", 2)))
-            self.vram_residency_refill_interval.setValue(int(d.get("vram_residency_refill_interval", 1)))
-            self.vram_block_interval.setValue(int(d.get("vram_block_check_interval", 1)))
-            self.vram_async_streams.setValue(int(d.get("vram_async_streams", 2)))
-            self.vram_video_vae_reserve.setValue(float(d.get("vram_video_vae_reserve_gb", 2.0)))
-            self.vram_audio_vae_reserve.setValue(float(d.get("vram_audio_vae_reserve_gb", 1.0)))
-            self.vram_video_vae_tile_size.setValue(int(d.get("vram_video_vae_tile_size", 256)))
-            self.vram_video_vae_tile_overlap.setValue(int(d.get("vram_video_vae_tile_overlap", 64)))
-            self.use_hybrid_model.setChecked(bool(d.get("use_hybrid_model", False))); self.hybrid_model.edit.setText(d.get("hybrid_model", ""))
-            self.fl2va_model.edit.setText(d.get("fl2va_model", "")); self.ref2va_model.edit.setText(d.get("ref2va_model", "")); self.text_encoder_model.edit.setText(d.get("text_encoder_model", "")); self.video_vae_model.edit.setText(d.get("video_vae_model", "")); self.audio_vae_model.edit.setText(d.get("audio_vae_model", ""))
-            saved_loras = d.get("loras", []) or []
-            for i, (row, strength) in enumerate(self.lora_rows):
-                item = saved_loras[i] if i < len(saved_loras) and isinstance(saved_loras[i], dict) else {}
-                row.edit.setText(str(item.get("path", ""))); strength.setValue(float(item.get("strength", 1.0)))
-        except Exception as e:
-            if getattr(self, "_codex_automation", False):
-                raise
-            self.append_log(f"Preset warning: {e}\n")
-        self._sync_hybrid_model_ui(self.use_hybrid_model.isChecked())
-        self._sync_resolution(); self._sync_mode()
-
-    @staticmethod
-    def _looks_like_speed_ema_lora(path: Path) -> bool:
-        name = path.name.lower()
-        if path.suffix.lower() != ".safetensors" or "ema" not in name:
-            return False
-        speed_markers = ("turbo", "4step", "4_step", "4-step", "speed", "fast", "distill", "acceler")
-        return any(marker in name for marker in speed_markers)
-
-    def _find_first_speed_ema_lora(self):
-        if not DEFAULT_LORA_DIR.is_dir():
-            return None
-        try:
-            files = sorted(DEFAULT_LORA_DIR.rglob("*.safetensors"), key=lambda x: str(x).lower())
-        except OSError:
-            return None
-        return next((p for p in files if self._looks_like_speed_ema_lora(p)), None)
-
-    def _apply_first_run_defaults(self):
-        """Apply defaults only when this install has no saved GUI state yet."""
-        if (PRESET_DIR / "minimax_h3_gui_last.json").is_file():
-            return
-        self.res_class.setCurrentText(DEFAULT_RESOLUTION)
-        self.aspect.setCurrentText("16:9")
-        self._set_frame_count(124)
-        self.vram_video_vae_tile_overlap.setValue(64)
-        self.preview_in_main_toggle.setChecked(True)
-        self._set_preview_in_main_tab(True, persist=False)
-        self.play_result_finished.setChecked(True)
-        self.play_result_queue_player.setChecked(True)
-        self.play_result_queue_player.setVisible(False)
-        self.steps.setValue(15)
-        self.scheduler.setCurrentText("simple")
-
-        speed_lora = self._find_first_speed_ema_lora()
-        if speed_lora is not None and self.lora_rows:
-            row, strength = self.lora_rows[0]
-            row.edit.setText(str(speed_lora))
-            strength.setValue(1.0)
-            self.steps.setValue(4)
-            self.scheduler.setCurrentText("beta")
-
-    def _resolve_hybrid_model_path(self, populate=False):
-        """Resolve a hybrid checkpoint from an explicit file/folder or auto-discover it."""
-        raw = self.hybrid_model.path().strip()
         roots = []
-        if raw:
-            requested = Path(raw).expanduser()
-            if requested.is_file() and requested.suffix.lower() == ".safetensors":
-                return requested.resolve()
-            if requested.is_dir():
-                roots.append(requested)
 
-        roots.extend([
-            ROOT / "models" / "minimax_h3" / "diffusion_models",
-            ROOT / "models" / "diffusion_models",
-            ROOT / "models" / "minimax_h3",
-            ROOT / "models",
-        ])
+        # Custom diffusion locations already entered by the user are valid search roots.
+        for raw in (self.fl2va_model.path(), self.ref2va_model.path()):
+            if not raw:
+                continue
+            candidate = Path(raw).expanduser()
+            if candidate.is_file():
+                if candidate.suffix.lower() == ".safetensors" and "hybrid" in candidate.name.lower():
+                    return str(candidate.resolve())
+                candidate = candidate.parent
+            if candidate.is_dir() and candidate not in roots:
+                roots.append(candidate)
+
+        default_root = ROOT / "models" / "minimax_h3"
+        diffusion_root = default_root / "diffusion_models"
+        for candidate in (diffusion_root, default_root):
+            if candidate.is_dir() and candidate not in roots:
+                roots.append(candidate)
+
+        matches = []
         seen = set()
-        candidates = []
         for root in roots:
             try:
-                key = str(root.resolve()).lower()
-            except OSError:
-                key = str(root).lower()
-            if key in seen or not root.is_dir():
-                continue
-            seen.add(key)
-            try:
-                for candidate in root.rglob("*.safetensors"):
-                    name = candidate.name.lower()
-                    if "hybrid" in name and ("minimax" in name or "h3" in name or "ref2va" in name):
-                        candidates.append(candidate)
-            except OSError:
+                for path in root.rglob("*.safetensors"):
+                    if "hybrid" not in path.name.lower():
+                        continue
+                    key = str(path.resolve()).lower()
+                    if key not in seen:
+                        seen.add(key)
+                        matches.append(path)
+            except (OSError, PermissionError):
                 continue
 
-        if not candidates:
-            return None
+        if not matches:
+            return ""
 
-        def score(path: Path):
-            name = path.name.lower()
-            return (
-                0 if "ref2va_hybrid" in name else 1,
-                0 if "b20-49" in name or "b20_49" in name else 1,
-                0 if "prun" in name else 1,
-                len(str(path)),
-                str(path).lower(),
-            )
-
-        found = sorted(set(candidates), key=score)[0].resolve()
-        if populate:
-            self.hybrid_model.edit.setText(str(found))
-        return found
-
-    def save_last(self):
-        if getattr(self, "_codex_automation", False):
-            return
-        PRESET_DIR.mkdir(parents=True, exist_ok=True)
-        data = self.settings_dict()
-        data["tab_order"] = self._current_tab_order()
-        data["vram_advanced_expanded"] = self.vram_advanced_toggle.isChecked()
-        (PRESET_DIR / "minimax_h3_gui_last.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
-    def load_last(self):
-        p = PRESET_DIR / "minimax_h3_gui_last.json"
-        if p.is_file():
+        # Prefer diffusion_models and shallow paths, then use alphabetical order so selection
+        # stays deterministic if the user has more than one hybrid checkpoint installed.
+        def sort_key(path):
             try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                self.vram_advanced_toggle.setChecked(data.get("vram_advanced_expanded", False) is True)
-                self.apply_settings(data)
-            except Exception: pass
-    def save_named(self):
-        name = self.preset_name.text().strip()
-        if not name: QMessageBox.information(self, "Preset", "Enter a preset name first."); return
-        safe = ''.join(c if c.isalnum() or c in '-_ .' else '_' for c in name).strip().replace(' ', '_')
-        PRESET_DIR.mkdir(parents=True, exist_ok=True); p = PRESET_DIR / f"minimax_h3_{safe}.json"; p.write_text(json.dumps(self.settings_dict(), indent=2), encoding="utf-8"); self.status.setText(f"Saved {p.name}")
-    def load_named(self):
-        PRESET_DIR.mkdir(parents=True, exist_ok=True); p, _ = QFileDialog.getOpenFileName(self, "Load preset", _dialog_start_dir("presets", fallback=PRESET_DIR), "JSON (*.json)")
-        if p:
-            _remember_dialog_folder("presets", p)
-            self.apply_settings(json.loads(Path(p).read_text(encoding="utf-8")))
-    def safe_preset(self):
-        self.mode.setCurrentIndex(0); self.res_class.setCurrentText("576 × 320"); self.aspect.setCurrentText("16:9"); self._set_frame_count(124); self.steps.setValue(10); self.cfg.setValue(1.0); self.shift.setValue(12); self.audio_shift.setValue(3); self.sampler.setCurrentText("euler"); self.scheduler.setCurrentText("simple")
+                rel = path.resolve().relative_to(diffusion_root.resolve())
+                return (0, len(rel.parts), path.name.lower(), str(path).lower())
+            except Exception:
+                try:
+                    rel = path.resolve().relative_to(default_root.resolve())
+                    return (1, len(rel.parts), path.name.lower(), str(path).lower())
+                except Exception:
+                    return (2, len(path.parts), path.name.lower(), str(path).lower())
 
-    def lora_args(self):
-        args = []
-        for row, strength in self.lora_rows:
-            path = row.path()
-            value = float(strength.value())
-            if path and value != 0.0:
-                args += ["--lora", path, "--lora-strength", str(value)]
-        return args
+        matches.sort(key=sort_key)
+        return str(matches[0].resolve())
 
-    def model_override_args(self, mode=None):
+    def model_override_args(self):
+        hybrid = self._find_hybrid_checkpoint() if self.use_hybrid_model.isChecked() else ""
+        pairs = [
+            ("--fl2va-checkpoint", hybrid if hybrid else self.fl2va_model.path()),
+            ("--ref2va-checkpoint", hybrid if hybrid else self.ref2va_model.path()),
+            ("--text-encoder", self.text_encoder_model.path()), ("--video-vae", self.video_vae_model.path()), ("--audio-vae", self.audio_vae_model.path()),
+        ]
         args = []
-        hybrid_path = self._resolve_hybrid_model_path(populate=True) if self.use_hybrid_model.isChecked() else None
-        hybrid = str(hybrid_path) if hybrid_path else ""
-        if hybrid:
-            if mode == 2:
-                args += ["--ref2va-checkpoint", hybrid]
-            elif mode in (0, 1):
-                args += ["--fl2va-checkpoint", hybrid]
-            else:
-                args += ["--fl2va-checkpoint", hybrid, "--ref2va-checkpoint", hybrid]
-        else:
-            for flag, value in (("--fl2va-checkpoint", self.fl2va_model.path()), ("--ref2va-checkpoint", self.ref2va_model.path())):
-                if value: args += [flag, value]
-        for flag, value in (("--text-encoder", self.text_encoder_model.path()), ("--video-vae", self.video_vae_model.path()), ("--audio-vae", self.audio_vae_model.path())):
+        for flag, value in pairs:
             if value: args += [flag, value]
         return args
+
+    def _minimax_missing_backend_files(self):
+        manifest = ROOT / "presets" / "extra_env" / "minimax_h3_vendor_manifest.json"
+        required = ["presets/extra_env/install_minimax_h3_vendor.py",
+                    "helpers/generate.py", "helpers/generate_ref.py", "helpers/refpacks.py",
+                    "runtime/headless_h3.py", "runtime/sample_worker.py", "runtime/sample_worker_ref.py",
+                    "runtime/refmod_support/core.py", "runtime/validate_install.py", "runtime/validate_models.py"]
+        try:
+            required.extend(json.loads(manifest.read_text(encoding="utf-8"))["files"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return [str(manifest)]
+        return [name for name in required if not (ROOT / name).is_file()]
+
+    def _minimax_bootstrap_ready(self):
+        return (PYTHON.is_file()
+                and (ROOT / "models" / "minimax_h3").is_dir()
+                and not self._minimax_missing_backend_files())
+
+    def _refresh_bootstrap_button(self):
+        if not hasattr(self, "install_minimax"):
+            return
+        if self._bootstrap_running:
+            self.install_minimax.setVisible(True)
+            self.install_minimax.setEnabled(False)
+            self.install_minimax.setText("Please wait while installing")
+            self.install_minimax_progress.setVisible(True)
+            return
+        if self.inference_engine.currentIndex()==1:
+            self.install_minimax.hide(); self.install_minimax_progress.hide()
+            return
+        ready = self._minimax_bootstrap_ready()
+        self.install_minimax.setVisible(not ready)
+        self.install_minimax.setEnabled(not ready)
+        self.install_minimax.setText("Install / Repair MiniMax H3")
+        self.install_minimax_progress.setVisible(False)
+
+    def _set_bootstrap_stage(self, text):
+        self._bootstrap_stage = str(text or "")
+        if self._bootstrap_running and getattr(self, "_bootstrap_log", None):
+            try:
+                with self._bootstrap_log.open("a", encoding="utf-8") as log:
+                    log.write(f"\n[{datetime.now().isoformat()}] {text}\n")
+            except OSError:
+                pass
+        if self._bootstrap_stage:
+            self.status.setText(self._bootstrap_stage)
+
+    def _start_minimax_bootstrap(self):
+        if self._bootstrap_running:
+            return
+        installer = ROOT / "presets" / "extra_env" / "install_mmh3.bat"
+        if not installer.is_file():
+            QMessageBox.critical(
+                self,
+                "MiniMax H3 installer",
+                f"The FrameVision MiniMax installer was not found:\n\n{installer}",
+            )
+            return
+        missing_local = [name for name in self._minimax_missing_backend_files() if not name.startswith("vendor/")]
+        if missing_local:
+            QMessageBox.critical(self, "FrameVision files missing",
+                "Restore these files from your FrameVision release, not GrizzlyMax:\n" + "\n".join(missing_local))
+            return
+        self._bootstrap_running = True
+        self._bootstrap_log = LOG_DIR / "minimax_h3_install.log"
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            self._bootstrap_log.write_text(f"MiniMax H3 install {datetime.now().isoformat()}\n", encoding="utf-8")
+        except OSError as exc:
+            self._bootstrap_install_failed(f"Cannot create installer log: {exc}")
+            return
+        self._refresh_bootstrap_button()
+        self._set_bootstrap_stage("Checking MiniMax H3 backend installation…")
+        threading.Thread(target=self._bootstrap_repo_worker, daemon=True).start()
+
+    def _bootstrap_repo_worker(self):
+        # The FrameVision installer now fetches only the pinned vendor backend.
+        # Never copy any standalone app files over FrameVision.
+        self.bootstrap_repo_finished.emit({"copied": 0})
+
+    def _bootstrap_repo_ready(self, payload):
+        if not self._bootstrap_running:
+            return
+        self._set_bootstrap_stage("Installing MiniMax H3 environment…")
+        installer = ROOT / "presets" / "extra_env" / "install_mmh3.bat"
+        proc = QProcess(self)
+        self._bootstrap_proc = proc
+        self._bootstrap_stage = "environment"
+        proc.setWorkingDirectory(str(ROOT))
+        proc.setProgram("cmd.exe")
+        missing = self._minimax_missing_backend_files()
+        self._bootstrap_vendor_only = (PYTHON.is_file() and bool(missing)
+            and all(name.startswith("vendor/") for name in missing)
+            and (ROOT / "models" / "minimax_h3").is_dir())
+        proc.setArguments(["/d", "/c", str(installer)] +
+                          (["--repair-vendor"] if self._bootstrap_vendor_only else []))
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("MINIMAX_H3_GUI_INSTALL", "1")
+        proc.setProcessEnvironment(env)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(self._bootstrap_process_output)
+        proc.finished.connect(self._bootstrap_environment_finished)
+        proc.start()
+        if not proc.waitForStarted(5000):
+            self._bootstrap_install_failed("Could not start presets\\extra_env\\install_mmh3.bat")
+
+    def _bootstrap_process_output(self):
+        proc = self._bootstrap_proc
+        if proc is None:
+            return
+        try:
+            raw = bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+        except Exception:
+            return
+        try:
+            with self._bootstrap_log.open("a", encoding="utf-8") as log:
+                log.write(raw)
+        except OSError as exc:
+            self.status.setText(f"Installer log write failed: {exc}")
+        # Keep the GUI responsive and useful without dumping an installer console
+        # into the footer.  The last meaningful line becomes the status text.
+        lines = [x.strip() for x in raw.replace("\r", "\n").split("\n") if x.strip()]
+        if lines:
+            self.status.setText(lines[-1][:180])
+
+    def _bootstrap_environment_finished(self, exit_code, exit_status):
+        if not self._bootstrap_running or self._bootstrap_stage != "environment":
+            return
+        self._bootstrap_process_output()
+        self._bootstrap_proc = None
+        if int(exit_code) != 0 or exit_status != QProcess.ExitStatus.NormalExit:
+            self._bootstrap_install_failed(f"Environment installer failed with exit code {int(exit_code)}.")
+            return
+        if not PYTHON.is_file():
+            self._bootstrap_install_failed(f"Environment installer finished, but Python was not found at:\n{PYTHON}")
+            return
+        if getattr(self, "_bootstrap_vendor_only", False):
+            self._bootstrap_running = False
+            self._bootstrap_stage = ""
+            self._set_bootstrap_stage("MiniMax H3 Comfy backend repaired")
+            self._refresh_bootstrap_button()
+            self.validate_install()
+            return
+        self._set_bootstrap_stage("Verifying MiniMax H3 runtime before downloads…")
+        proc = QProcess(self)
+        self._bootstrap_proc = proc
+        self._bootstrap_stage = "runtime_validation"
+        proc.setWorkingDirectory(str(ROOT))
+        proc.setProgram(str(PYTHON))
+        proc.setArguments(["-u", "-m", "runtime.validate_install"])
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(self._bootstrap_process_output)
+        proc.finished.connect(self._bootstrap_runtime_validation_finished)
+        proc.start()
+        if not proc.waitForStarted(5000):
+            self._bootstrap_install_failed("Could not start MiniMax runtime validation.")
+
+    def _bootstrap_runtime_validation_finished(self, exit_code, exit_status):
+        if not self._bootstrap_running or self._bootstrap_stage != "runtime_validation":
+            return
+        self._bootstrap_process_output()
+        self._bootstrap_proc = None
+        if int(exit_code) != 0 or exit_status != QProcess.ExitStatus.NormalExit:
+            self._bootstrap_install_failed(f"Runtime validation failed with exit code {int(exit_code)}. Model downloads were not started.")
+            return
+        self._start_bootstrap_model_download()
+
+    def _start_bootstrap_model_download(self):
+        self._set_bootstrap_stage("Downloading MiniMax H3 text encoder, VAEs and available LoRAs…")
+        code = r'''from runtime import download_models as d
+files=d.repo_files()
+need=[d.REMOTE_TE,d.REMOTE_VVAE,d.REMOTE_AVAE]
+missing=[x for x in need if x not in files]
+if missing: raise RuntimeError("Required model file(s) missing from repository: " + ", ".join(missing))
+loras=d.live_lora_files()
+d.download(d.REMOTE_TE,d.TE,d.LOCAL_TE)
+d.download(d.REMOTE_VVAE,d.VVAE,d.LOCAL_VVAE)
+d.download(d.REMOTE_AVAE,d.AVAE,d.LOCAL_AVAE)
+for item in loras: d.download(item["path"],d.LORAS,d.Path(item["path"]).name)
+print("FRAMEVISION_MINIMAX_ALL_DOWNLOADS_COMPLETE", flush=True)
+'''
+        proc = QProcess(self)
+        self._bootstrap_proc = proc
+        self._bootstrap_stage = "models"
+        proc.setWorkingDirectory(str(ROOT))
+        proc.setProgram(str(PYTHON))
+        proc.setArguments(["-u", "-c", code])
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(self._bootstrap_process_output)
+        proc.finished.connect(self._bootstrap_models_finished)
+        proc.start()
+        if not proc.waitForStarted(5000):
+            self._bootstrap_install_failed("The MiniMax H3 model downloader could not be started.")
+
+    def _bootstrap_models_finished(self, exit_code, exit_status):
+        if not self._bootstrap_running or self._bootstrap_stage != "models":
+            return
+        self._bootstrap_process_output()
+        self._bootstrap_proc = None
+        if int(exit_code) != 0 or exit_status != QProcess.ExitStatus.NormalExit:
+            self._bootstrap_install_failed(f"Model/LoRA download failed with exit code {int(exit_code)}.")
+            return
+        self._bootstrap_running = False
+        self._bootstrap_stage = ""
+        self._set_bootstrap_stage("MiniMax H3 installation complete")
+        self._refresh_bootstrap_button()
+        self.validate_install()
+
+    def _bootstrap_install_failed(self, message):
+        proc = self._bootstrap_proc
+        self._bootstrap_proc = None
+        self._bootstrap_running = False
+        self._bootstrap_stage = ""
+        if proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
+            proc.kill()
+        self.status.setText("MiniMax H3 installation failed")
+        # Keep the install button visible even when a failed attempt happened to
+        # create one or more of the marker directories.
+        if hasattr(self, "install_minimax"):
+            self.install_minimax.setVisible(True)
+            self.install_minimax.setEnabled(True)
+            self.install_minimax.setText("Install / Repair MiniMax H3")
+            self.install_minimax_progress.setVisible(False)
+        log_path = getattr(self, "_bootstrap_log", LOG_DIR / "minimax_h3_install.log")
+        try:
+            with log_path.open("a", encoding="utf-8") as log:
+                log.write(f"\nFAILED: {message}\n")
+        except OSError:
+            pass
+        QMessageBox.critical(self, "MiniMax H3 installer", f"{message}\n\nInstallation log: {log_path}")
 
     @staticmethod
     def _update_rel_allowed(rel: str) -> bool:
@@ -7899,6 +4694,15 @@ class MainWindow(QMainWindow):
         if not parts or parts[0].lower() in {x.lower() for x in APP_UPDATE_EXCLUDED_TOP}:
             return False
         low = rel.lower()
+        if low in {"presets/extra_env/install.bat", "presets/extra_env/install_mmh3.bat", "runtime/validate_models.py"}:
+            return False
+        if low.startswith("runtime/fv_tela/") or low=="presets/extra_env/install_tela.bat" or low in {"helpers/queue_adapter.py","helpers/worker.py"}:
+            return False
+        # FrameVision owns these GUI integration files. Never replace them
+        # with standalone-repository copies during an application update.
+        if low in {"helpers/minimax_h3_gui.py", "helpers/minimax_music_clip.py",
+                   "helpers/tools_tab.py", "helpers/beatsyncfx_bridge.py", "helpers/minimax_timeline.py"}:
+            return False
         if any(low == p.lower() or low.startswith(p.lower() + "/") for p in APP_UPDATE_EXCLUDED_PREFIXES):
             return False
         if "__pycache__" in {x.lower() for x in parts} or low.endswith((".pyc", ".pyo")):
@@ -7914,12 +4718,18 @@ class MainWindow(QMainWindow):
         return h.hexdigest()
 
     def _startup_update_check(self):
+        if not self.auto_update_enabled.isEnabled():
+            return
         if getattr(self, "_closing", False):
             return
         if hasattr(self, "auto_update_enabled") and self.auto_update_enabled.isChecked():
             self._check_for_updates(manual=False)
 
     def _check_for_updates(self, manual=False):
+        if not self.auto_update_enabled.isEnabled():
+            if manual:
+                QMessageBox.information(self, "MiniMax H3", "Standalone updates are disabled in FrameVision. Use Install / Repair MiniMax H3 for the backend.")
+            return
         if self._update_check_running:
             if manual:
                 QMessageBox.information(self, "Application update", "An update check is already running.")
@@ -7952,7 +4762,12 @@ class MainWindow(QMainWindow):
             extract_dir = temp_dir / "extract"
             extract_dir.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(zip_path, "r") as zf:
-                zf.extractall(extract_dir)
+                zf.extractall(extract_dir, members=[
+                    member for member in zf.infolist()
+                    if len(member.filename.replace("\\", "/").split("/")) < 2
+                    or member.filename.replace("\\", "/").split("/")[1].lower()
+                    not in {"beatsyncfx", "beatsyncfx_fv"}
+                ])
 
             roots = [p for p in extract_dir.iterdir() if p.is_dir()]
             if len(roots) != 1:
@@ -8041,138 +4856,6 @@ class MainWindow(QMainWindow):
             return
         self._install_update(payload)
 
-    def _write_external_update_launcher(self, payload):
-        """Stage a detached Windows updater that replaces files only after this GUI exits."""
-        source_root = Path(payload.get("source_root") or "")
-        temp_dir = Path(payload.get("temp_dir") or "")
-        changed = [str(rel).replace("\\", "/") for rel in (payload.get("changed") or []) if self._update_rel_allowed(rel)]
-        if not source_root.is_dir() or not temp_dir.is_dir():
-            raise RuntimeError("The downloaded update staging folder is no longer available.")
-        if not changed:
-            raise RuntimeError("The update contains no eligible changed application files.")
-
-        launcher_dir = Path(tempfile.mkdtemp(prefix="grizzlymax_updater_"))
-        ps1_path = launcher_dir / "grizzlymax_update.ps1"
-        bat_path = launcher_dir / "update.bat"
-        state_stage = temp_dir / "installed_update_state.json"
-        state = {
-            "repository": APP_UPDATE_REPO,
-            "commit": payload.get("commit", ""),
-            "installed_at": datetime.now().isoformat(timespec="seconds"),
-            "files": payload.get("manifest", []),
-        }
-        state_stage.write_text(json.dumps(state, indent=2), encoding="utf-8")
-
-        updater_payload = launcher_dir / "update_payload.json"
-        updater_payload.write_text(json.dumps({
-            "parent_pid": int(os.getpid()),
-            "app_root": str(ROOT.resolve()),
-            "source_root": str(source_root.resolve()),
-            "download_temp": str(temp_dir.resolve()),
-            "state_stage": str(state_stage.resolve()),
-            "state_destination": str(APP_UPDATE_STATE.resolve()),
-            "start_bat": str((ROOT / "start.bat").resolve()),
-            "python_exe": str(PYTHON.resolve()),
-            "gui_script": str(Path(__file__).resolve()),
-            "changed": changed,
-        }, indent=2), encoding="utf-8")
-
-        ps1 = r'''param([Parameter(Mandatory=$true)][string]$PayloadPath)
-$ErrorActionPreference = 'Stop'
-$data = Get-Content -LiteralPath $PayloadPath -Raw | ConvertFrom-Json
-$parentPid = [int]$data.parent_pid
-$appRoot = [string]$data.app_root
-$sourceRoot = [string]$data.source_root
-$downloadTemp = [string]$data.download_temp
-$stateStage = [string]$data.state_stage
-$stateDestination = [string]$data.state_destination
-$startBat = [string]$data.start_bat
-$pythonExe = [string]$data.python_exe
-$guiScript = [string]$data.gui_script
-$logDir = Join-Path $appRoot 'logs'
-$logPath = Join-Path $logDir 'app_update_last.log'
-New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-"[$(Get-Date -Format s)] External updater started. Waiting for GUI PID $parentPid." | Set-Content -LiteralPath $logPath -Encoding UTF8
-$deadline = (Get-Date).AddSeconds(120)
-while ((Get-Date) -lt $deadline) {
-    $proc = Get-Process -Id $parentPid -ErrorAction SilentlyContinue
-    if ($null -eq $proc) { break }
-    Start-Sleep -Milliseconds 250
-}
-if (Get-Process -Id $parentPid -ErrorAction SilentlyContinue) {
-    throw "MiniMax H3 Standalone did not close within 120 seconds."
-}
-Start-Sleep -Milliseconds 500
-$count = 0
-foreach ($relValue in $data.changed) {
-    $rel = [string]$relValue
-    $nativeRel = $rel.Replace('/', [IO.Path]::DirectorySeparatorChar)
-    $src = Join-Path $sourceRoot $nativeRel
-    $dst = Join-Path $appRoot $nativeRel
-    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "Update source file is missing: $rel" }
-    $dstDir = Split-Path -Parent $dst
-    if ($dstDir) { New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }
-    $copied = $false
-    $lastError = $null
-    for ($attempt = 1; $attempt -le 30; $attempt++) {
-        try {
-            $tmp = "$dst.update_tmp"
-            Copy-Item -LiteralPath $src -Destination $tmp -Force
-            Move-Item -LiteralPath $tmp -Destination $dst -Force
-            $copied = $true
-            break
-        } catch {
-            $lastError = $_.Exception.Message
-            Remove-Item -LiteralPath "$dst.update_tmp" -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Milliseconds 500
-        }
-    }
-    if (-not $copied) { throw "Could not replace $rel after 30 attempts. $lastError" }
-    $count++
-    "[$(Get-Date -Format s)] Updated: $rel" | Add-Content -LiteralPath $logPath -Encoding UTF8
-}
-$stateDir = Split-Path -Parent $stateDestination
-if ($stateDir) { New-Item -ItemType Directory -Force -Path $stateDir | Out-Null }
-Copy-Item -LiteralPath $stateStage -Destination $stateDestination -Force
-"[$(Get-Date -Format s)] Update complete: $count file(s)." | Add-Content -LiteralPath $logPath -Encoding UTF8
-Remove-Item -LiteralPath $downloadTemp -Recurse -Force -ErrorAction SilentlyContinue
-if (Test-Path -LiteralPath $startBat -PathType Leaf) {
-    Start-Process -FilePath $startBat -WorkingDirectory $appRoot
-} elseif (Test-Path -LiteralPath $pythonExe -PathType Leaf) {
-    Start-Process -FilePath $pythonExe -ArgumentList @($guiScript) -WorkingDirectory $appRoot
-} else {
-    throw "Update installed, but neither start.bat nor the bundled Python executable could be found for restart."
-}
-"[$(Get-Date -Format s)] Restart launched." | Add-Content -LiteralPath $logPath -Encoding UTF8
-$launcherDir = Split-Path -Parent $PayloadPath
-$cleanupCommand = 'ping 127.0.0.1 -n 3 >nul & rmdir /s /q "' + $launcherDir + '"'
-Start-Process -WindowStyle Hidden -FilePath 'cmd.exe' -ArgumentList @('/c', $cleanupCommand)
-'''
-        ps1_path.write_text(ps1, encoding="utf-8-sig")
-
-        bat = r'''@echo off
-setlocal
-title GrizzlyMax MiniMax H3 Updater
-echo.
-echo GrizzlyMax updater is waiting for MiniMax H3 Standalone to close...
-echo Do not close this window while files are being updated.
-echo.
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0grizzlymax_update.ps1" -PayloadPath "%~dp0update_payload.json"
-set "RC=%ERRORLEVEL%"
-if not "%RC%"=="0" (
-  echo.
-  echo ================================================================
-  echo UPDATE FAILED. No automatic restart was attempted.
-  echo Check logs\app_update_last.log in the application folder.
-  echo ================================================================
-  echo.
-  pause
-)
-exit /b %RC%
-'''
-        bat_path.write_text(bat, encoding="utf-8")
-        return bat_path
-
     def _install_update(self, payload):
         if self.proc and self.proc.state() != QProcess.ProcessState.NotRunning:
             QMessageBox.warning(
@@ -8182,31 +4865,6 @@ exit /b %RC%
             )
             self._cleanup_update_payload(payload)
             return
-
-        if os.name == "nt":
-            try:
-                updater_bat = self._write_external_update_launcher(payload)
-                self.save_last()
-                self.status.setText("Update prepared — closing app so the external updater can install it…")
-                flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-                subprocess.Popen(
-                    ["cmd.exe", "/c", str(updater_bat)],
-                    cwd=str(updater_bat.parent),
-                    creationflags=flags,
-                )
-                if payload is self._update_payload:
-                    self._update_payload = None
-                QApplication.instance().quit()
-                return
-            except Exception as exc:
-                QMessageBox.critical(
-                    self,
-                    "Application update",
-                    f"The external updater could not be started.\n\n{type(exc).__name__}: {exc}"
-                )
-                self._cleanup_update_payload(payload)
-                return
-
         source_root = Path(payload["source_root"])
         changed = payload.get("changed", [])
         try:
@@ -8239,7 +4897,7 @@ exit /b %RC%
         restart = QMessageBox.question(
             self,
             "Application update installed",
-            "The update was installed successfully.\n\nRestart MiniMax H3 Standalone now?",
+            "The update was installed successfully and the temporary download folder was cleaned.\n\nRestart MiniMax H3 Standalone now?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
         )
@@ -8248,68 +4906,75 @@ exit /b %RC%
             start_bat = ROOT / "start.bat"
             try:
                 if start_bat.is_file():
-                    subprocess.Popen([str(start_bat)], cwd=str(ROOT))
+                    if os.name == "nt" and hasattr(os, "startfile"):
+                        os.startfile(str(start_bat))
+                    else:
+                        subprocess.Popen([str(start_bat)], cwd=str(ROOT))
                 else:
                     subprocess.Popen([str(PYTHON), str(Path(__file__).resolve())], cwd=str(ROOT))
                 QApplication.instance().quit()
             except Exception as exc:
                 QMessageBox.warning(self, "Restart", f"The update is installed, but the app could not restart automatically.\n\n{exc}\n\nPlease restart it manually.")
 
-    def validate_install(self, interactive=True):
-        # The startup model-only validation stays silent. The footer button opens
-        # an actionable preflight for all portable subcomponents.
-        if interactive:
-            try:
-                from runtime.install_preflight import PreflightDialog
-                if self.image_widget is not None:
-                    self.image_widget.save_timer.stop()
-                    self.image_widget.save()
-                dialog = PreflightDialog(self)
-                dialog.exec()
-                if self.image_widget is not None: self.image_widget.reload_install_settings()
-            except Exception as exc:
-                QMessageBox.warning(self, 'Installation preflight', f'Unable to scan optional components: {exc}')
-        self._validate_minimax_models()
-
-    def _validate_minimax_models(self):
-        if not PYTHON.is_file(): self.status.setText("Environment missing"); return
-        mode = self.mode.currentIndex()
-        if self.use_hybrid_model.isChecked():
-            hybrid = self._resolve_hybrid_model_path(populate=True)
-            if hybrid is None:
-                QMessageBox.warning(self, "Hybrid model missing", "Use hybrid model is enabled, but no compatible hybrid .safetensors checkpoint was found in the selected path or MiniMax model folders.")
-                return
+    def validate_install(self):
+        if self.inference_engine.currentIndex() == 1:
+            try: self._tela_backend().exe(); self.status.setText("Tela engine installed — Generate checks models")
+            except Exception: self.status.setText("Tela — Generate to install")
+            return
+        if self._bootstrap_running:
+            return
+        previous = getattr(self, "_validator", None)
+        if previous is not None and previous.state() != QProcess.ProcessState.NotRunning:
+            return
+        if not PYTHON.is_file():
+            self.status.setText("Environment missing")
+            self._refresh_bootstrap_button()
+            return
+        missing = self._minimax_missing_backend_files()
+        if missing:
+            self.status.setText("MiniMax Comfy backend files missing — Install / Repair")
+            self.append_log("Missing MiniMax backend files: " + ", ".join(missing[:8]) + "\n")
+            self._refresh_bootstrap_button()
+            return
         self.status.setText("Validating…")
-        args = ["-m", "runtime.validate_models"] + self.model_override_args(mode)
+        args = ["-m", "runtime.validate_models", "--install-check"] + self.model_override_args()
+        mode = self.mode.currentIndex()
         args += ["--mode", "ref2va" if mode == 2 else "fl2va"]
-        p = QProcess(self); p.setWorkingDirectory(str(ROOT)); p.setProgram(str(PYTHON)); p.setArguments(args); p.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        p = QProcess(self)
+        p.setWorkingDirectory(str(ROOT))
+        p.setProgram(str(PYTHON))
+        p.setArguments(args)
+        p.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         buf = []
-        p.readyReadStandardOutput.connect(lambda: buf.append(bytes(p.readAllStandardOutput()).decode(errors='replace')))
+        def drain():
+            buf.append(bytes(p.readAllStandardOutput()).decode(errors="replace"))
         def done(code, status):
-            text = ''.join(buf)
-            if self.extended_logging.isChecked(): self.append_log(text + "\n")
-            elif code != 0: self.append_log(text + "\n")
-            else: self.append_log("Validation OK\n")
-            # This is a MiniMax model/checkpoint check, not the installation
-            # preflight. Fresh installs intentionally have no diffusion model:
-            # those are selected/downloaded later in Settings.
-            if code == 0:
-                self.status.setText("MiniMax models ready")
-                self.status.setToolTip("Selected MiniMax checkpoint, text encoder and VAEs validated.")
+            drain()
+            output = "".join(buf)
+            success = code == 0 and status == QProcess.ExitStatus.NormalExit
+            pending = success and "INSTALL OK - DIFFUSION CHECKPOINT REQUIRED" in output
+            if self.extended_logging.isChecked() or not success:
+                self.append_log(output + "\n")
+            elif pending:
+                self.append_log("Installation OK. Select or download a supported diffusion checkpoint in Settings > Model overrides.\n")
             else:
-                lower = text.lower()
-                missing_diffusion = any(token in lower for token in (
-                    "no fl2va model checkpoint found", "no ref2va model checkpoint found",
-                    "no compatible fl2va model", "no compatible ref2va model",
-                    "fl2va model: path does not exist", "ref2va model: path does not exist",
-                ))
-                if missing_diffusion:
-                    self.status.setText("Select checkpoint in Settings")
-                    self.status.setToolTip("Installation components are separate from model validation. Choose/download the current INT4 or INT8 checkpoint in Settings; see the log for any additional model errors.")
-                else:
-                    self.status.setText("MiniMax model check failed")
-                    self.status.setToolTip("Model validation failed. See the application log for missing/incompatible model files.")
-        p.finished.connect(done); p.start(); self._validator = p
+                self.append_log("Validation OK\n")
+            if not self._bootstrap_running:
+                self.status.setText("Install OK — select diffusion checkpoint in Settings" if pending else ("Install OK" if success else "Validation failed"))
+            self._validator = None
+            p.deleteLater()
+        def failed(error):
+            if error == QProcess.ProcessError.FailedToStart:
+                self.append_log("Could not start MiniMax model validation: " + p.errorString() + "\n")
+                if not self._bootstrap_running:
+                    self.status.setText("Validation failed to start")
+                self._validator = None
+                p.deleteLater()
+        p.readyReadStandardOutput.connect(drain)
+        p.finished.connect(done)
+        p.errorOccurred.connect(failed)
+        self._validator = p
+        p.start()
 
     def _unload_prompt_builder_llm_for_generation(self):
         """Release any Prompt Builder LLM before a MiniMax job is queued/started.
@@ -8318,7 +4983,11 @@ exit /b %RC%
         GGUF/llama-server or Ollama model cannot quietly keep several GiB of VRAM
         occupied when video generation begins. Failures are non-fatal but are logged.
         """
-        if not self.builder_port:
+        if getattr(self, "_batch_submitting", False):
+            if getattr(self, "_batch_builder_unloaded", False):
+                return
+            self._batch_builder_unloaded = True
+        if not self.builder_port or not self._builder_status_on_port(self.builder_port):
             return
         base = f"http://127.0.0.1:{int(self.builder_port)}"
         try:
@@ -8421,18 +5090,25 @@ exit /b %RC%
             QMessageBox.warning(self, "Insert subject descriptions", str(exc))
 
     def _load_refpacks(self):
-        from helpers.refpacks import LIBRARY, expand, header
+        try:
+            from helpers.refpacks import LIBRARY, expand, header
+        except Exception as exc:
+            QMessageBox.warning(self, "RefPacks backend missing", str(exc)); return
         LIBRARY.mkdir(parents=True, exist_ok=True)
         paths, _ = QFileDialog.getOpenFileNames(self, "Load native RefPacks", str(LIBRARY), "Native RefPacks (*.safetensors *.json)")
         if not paths: return
         try:
             combined = self.refpacks.paths() + paths
+            if len(combined)>25: raise ValueError("Maximum 25 selected packs or bundles.")
             for p in expand(combined): header(p)
             self.refpacks.set_paths(combined)
         except Exception as exc: QMessageBox.warning(self, "RefPacks", str(exc))
 
     def _save_refpack_bundle(self):
-        from helpers.refpacks import LIBRARY, save_bundle
+        try:
+            from helpers.refpacks import LIBRARY, save_bundle
+        except Exception as exc:
+            QMessageBox.warning(self, "RefPacks backend missing", str(exc)); return
         folder = LIBRARY / "bundles"; folder.mkdir(parents=True, exist_ok=True)
         path, _ = QFileDialog.getSaveFileName(self, "Save native bundle", str(folder / "bundle.json"), "Bundle (*.json)")
         if not path: return
@@ -8440,7 +5116,10 @@ exit /b %RC%
         except Exception as exc: QMessageBox.warning(self, "RefPacks", str(exc))
 
     def _preview_refpacks(self):
-        from helpers.refpacks import plan
+        try:
+            from helpers.refpacks import plan
+        except Exception as exc:
+            QMessageBox.warning(self, "RefPacks backend missing", str(exc)); return
         try:
             mapping, compiled, _ = plan(self.refpacks.paths(), self.prompt.toPlainText(), self.refpack_auto_outfit.isChecked(), self.refpack_raw.isChecked(), len(self.ref_images.paths()), 0, len(self.ref_audios.paths()))
             msg = "\n".join(f"{label}: {p.name} -> {', '.join(markers)}" for p, _, _, label, markers in mapping)
@@ -8449,7 +5128,10 @@ exit /b %RC%
         except Exception as exc: QMessageBox.warning(self, "RefPacks", str(exc))
 
     def _create_refpack_dialog(self):
-        from helpers.refpacks import LIBRARY, ROLES
+        try:
+            from helpers.refpacks import LIBRARY, ROLES
+        except Exception as exc:
+            QMessageBox.warning(self, "RefPacks backend missing", str(exc)); return
         if not PYTHON.is_file(): QMessageBox.warning(self,"RefPacks","MiniMax environment missing"); return
         for proc in (self.proc, getattr(self,"_refmod_creation",None), getattr(self,"_refpack_creation",None)):
             if proc is not None and proc.state()!=QProcess.ProcessState.NotRunning:
@@ -8494,7 +5176,7 @@ exit /b %RC%
             if getattr(self, "_closing", False): return
             self.refpack_create_button.setEnabled(True); self.refpack_create_button.setText("Create RefPack…")
             if code==0 and dest.is_file():
-                if len(self.refpacks.paths())<15: self.refpacks.set_paths(self.refpacks.paths()+[str(dest)])
+                if len(self.refpacks.paths())<25: self.refpacks.set_paths(self.refpacks.paths()+[str(dest)])
                 QMessageBox.information(self,"RefPack saved",str(dest))
             else: QMessageBox.warning(self,"RefPack failed","See MiniMax log for details.")
             if not getattr(self, "_closing", False): self._start_next_pending()
@@ -8503,21 +5185,29 @@ exit /b %RC%
         proc.start()
 
     def _create_refmod_dialog(self):
+        if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "RefPacks busy", "Finish RefPack creation first."); return
         """Create a Full Reference RefMod in an isolated subprocess (never main Qt thread)."""
         if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning:
             QMessageBox.warning(self, "RefPacks busy", "Finish RefPack creation first."); return
+        if not (ROOT / "runtime" / "refmod_create.py").is_file():
+            QMessageBox.warning(self, "RefMod runtime missing", "Update the MiniMax backend first: runtime/refmod_create.py is missing."); return
+        if self.proc is not None and self.proc.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "MiniMax busy", "Finish the current generation first."); return
+        if self._framevision_queue_mode() and any(j.get("state") in ("pending", "running") for j in self._framevision_queue_job_records()):
+            QMessageBox.warning(self, "FrameVision queue busy", "Finish pending MiniMax jobs before creating RefMods."); return
         if not PYTHON.is_file():
             QMessageBox.warning(self, "MiniMax environment missing", f"Cannot find: {PYTHON}")
             return
         images, _ = QFileDialog.getOpenFileNames(
             self, "Choose 1-8 reference images (Cancel for video)",
-            _dialog_start_dir("ref_images", fallback=ROOT),
+            str(ROOT),
             "Images (*.png *.jpg *.jpeg *.webp *.bmp)")
         videos = []
         if not images:
             video, _ = QFileDialog.getOpenFileName(
                 self, "Choose a 360-degree reference video (Cancel to abort)",
-                _dialog_start_dir("ref_videos", fallback=ROOT),
+                str(ROOT),
                 "Videos (*.mp4 *.mov *.mkv *.webm *.avi)")
             if not video:
                 return
@@ -8525,10 +5215,10 @@ exit /b %RC%
         if len(images) > 8:
             QMessageBox.warning(self, "Too many images", "Select at most eight images for one character.")
             return
-        name, ok = QFileDialog.getSaveFileName(
+        name, _ = QFileDialog.getSaveFileName(
             self, "Save H3 RefMod", str(ROOT / "models" / "minimax_h3" / "refmods" / (Path((images or videos)[0]).stem + ".safetensors")),
             "H3 RefMods (*.safetensors)")
-        if not ok or not name:
+        if not name:
             return
         destination = Path(name)
         if destination.suffix.lower() != ".safetensors":
@@ -8592,9 +5282,12 @@ exit /b %RC%
             else:
                 QMessageBox.warning(self, "RefMod creation failed", "Check the MiniMax H3 log for the extractor error. Your existing references were not changed.")
         proc.finished.connect(finished)
+        proc.errorOccurred.connect(lambda error: finished(-1, None) if error == QProcess.ProcessError.FailedToStart else None)
         proc.start()
 
     def _create_voice_refmod_dialog(self):
+        if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "RefPacks busy", "Finish RefPack creation first."); return
         if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning:
             QMessageBox.warning(self, "RefPacks busy", "Finish RefPack creation first."); return
         """Encode a voice-only RefMod, separate from the visual RefMod.
@@ -8603,19 +5296,25 @@ exit /b %RC%
         Original RefMod format by Luisa; Gary's shared experiments helped
         establish the visual/audio split. Thanks to Gary and ChatGPT.
         """
+        if not (ROOT / "runtime" / "refmod_voice_create.py").is_file():
+            QMessageBox.warning(self, "RefMod runtime missing", "Update the MiniMax backend first: runtime/refmod_voice_create.py is missing."); return
+        if self.proc is not None and self.proc.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "MiniMax busy", "Finish the current generation first."); return
+        if self._framevision_queue_mode() and any(j.get("state") in ("pending", "running") for j in self._framevision_queue_job_records()):
+            QMessageBox.warning(self, "FrameVision queue busy", "Finish pending MiniMax jobs before creating RefMods."); return
         if not PYTHON.is_file():
             QMessageBox.warning(self, "MiniMax environment missing", f"Cannot find: {PYTHON}")
             return
         sample, _ = QFileDialog.getOpenFileName(
             self, "Choose voice sample (first 30 seconds encoded)",
-            _dialog_start_dir("ref_audios", fallback=ROOT),
+            str(ROOT),
             "Audio/Video (*.wav *.mp3 *.flac *.m4a *.ogg *.aac *.mp4 *.mkv *.mov)")
         if not sample:
             return
-        name, ok = QFileDialog.getSaveFileName(
+        name, _ = QFileDialog.getSaveFileName(
             self, "Save Voice RefMod", str(ROOT / "models" / "minimax_h3" / "refmods" / (Path(sample).stem + "_voice.safetensors")),
             "H3 RefMods (*.safetensors)")
-        if not ok or not name:
+        if not name:
             return
         destination = Path(name)
         if destination.suffix.lower() != ".safetensors":
@@ -8667,565 +5366,750 @@ exit /b %RC%
                 QMessageBox.warning(self, "Voice RefMod creation failed",
                     "See MiniMax H3 log for the audio extractor error.")
         proc.finished.connect(finished)
+        proc.errorOccurred.connect(lambda error: finished(-1, None) if error == QProcess.ProcessError.FailedToStart else None)
         proc.start()
 
-    def _batch_resolution_settings(self, spec, settings):
-        """Map user-readable resolution labels and dimensions to native H3 GUI presets."""
-        resolution = spec.get("resolution", None)
-        width, height = spec.get("width"), spec.get("height")
-        if resolution is not None:
-            value = str(resolution).lower().replace(" ", "").replace("×", "x")
-            shortcuts = {"384p": (736, 384), "448p": (832, 448),
-                         "480p": (832, 448), "576p": (1024, 576),
-                         "704p": (1280, 704), "720p": (1280, 704),
-                         "768p": (1344, 768), "896p": (1600, 896),
-                         "1080p": (1920, 1088)}
-            if resolution in RESOLUTION_PRESETS and width is None and height is None:
-                settings["resolution"] = resolution
-                return
-            if resolution in WIDESCREEN_21_9_PRESETS and width is None and height is None:
-                settings["aspect"] = "21:9"
-                settings["widescreen_quality"] = resolution
-                return
-            if value in shortcuts:
-                width, height = shortcuts[value]
-            elif "x" in value:
-                a, b = value.split("x", 1)
-                width, height = int(a), int(b)
-            elif resolution in RESOLUTION_PRESETS:
-                settings["resolution"] = resolution
-                return
-            else:
-                raise ValueError(f"Unsupported resolution: {resolution}")
-        if width is None and height is None:
-            return
-        if width is None or height is None:
-            raise ValueError("Both width and height are required.")
-        width, height = int(width), int(height)
-        for name, dims in RESOLUTION_PRESETS.items():
-            for aspect, size in dims.items():
-                if size == (width, height):
-                    settings["resolution"] = name
-                    settings["aspect"] = aspect
-                    return
-        for name, size in WIDESCREEN_21_9_PRESETS.items():
-            if size == (width, height):
-                settings["aspect"] = "21:9"
-                settings["widescreen_quality"] = name
-                return
-        raise ValueError(f"Resolution {width} x {height} is not an H3 preset.")
+    def _taomate_runtime(self):
+        path = ROOT / "runtime" / "fv_tela" / "taomate.py"
+        if not path.is_file():
+            raise FileNotFoundError("Install TaoMate-RefVSR from Optional Installs first.")
+        spec = importlib.util.spec_from_file_location("fv_taomate_runtime", path)
+        t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t)
+        backend = t.shared()
+        t.check_engine(backend)
+        for name in ("adapter.safetensors", "upsampler.safetensors"):
+            if not backend.valid_model(t.WEIGHTS / name):
+                raise FileNotFoundError("Missing or incomplete TaoMate weight: " + name)
+        return t
+
+    def _taomate_settings(self, B, cp, mode, w, h, seed, folder):
+        t = self._taomate_runtime()
+        scale = int(self.taomate_scale.currentData())
+        if scale != 2 and max(w*scale, h*scale) > 4096:
+            raise ValueError("TaoMate custom output is limited to 4096 pixels per side. Reduce generation resolution or scale.")
+        # TaoMate uses the Ref2VA branch even when the source was generated by FL2VA.
+        restore_cp = cp if mode == 2 else self.ref2va_model.path()
+        if not restore_cp or not Path(restore_cp).is_file():
+            restore_cp = B.native_checkpoint("Ref2VA")
+        restore_cp = Path(restore_cp).resolve()
+        if "fl2va" in restore_cp.name.lower() or not B.valid_model(restore_cp):
+            raise ValueError("Select/install a compatible MiniMax H3 Ref2VA checkpoint for TaoMate.")
+        quant = t.resolve_quant(restore_cp, "auto", B)
+        if quant in ("nvfp4", "nvfp4a8"):
+            raise ValueError("TaoMate requires a compatible non-Blackwell Ref2VA checkpoint in this integration.")
+        text_quant = next((q for q, local in t.TEXTS.items() if B.ensure_local_model(local)), None)
+        if not text_quant:
+            raise ValueError("Install the compatible Tela text encoder for TaoMate first.")
+        for _, _, local in B.FILES[2:]:
+            if not B.ensure_local_model(local):
+                raise ValueError("Required TaoMate VAE missing: " + local)
+        refs = self.ref_images.paths()[:3] if mode == 2 else []
+        if any(not Path(ref).is_file() or Path(ref).suffix.lower() not in t.IMAGE_EXTS for ref in refs):
+            raise ValueError("TaoMate needs valid reference image files.")
+        return dict(checkpoint=str(restore_cp), quant=quant, quant_mode=quant,
+                    references=refs,
+                    prompt="Restore fine details while preserving the original subjects, motion, composition and lighting.",
+                    size="2x" if scale == 2 else f"{w*scale}x{h*scale}",
+                    steps=2, denoise=0.5, seed=seed, budget="auto",
+                    text_quant=text_quant, spark=self.tela_spark.isChecked(), output=str(folder))
+
+    def _taomate_toggle(self, checked):
+        if checked:
+            try: self._taomate_runtime()
+            except Exception as exc:
+                self.taomate_enabled.blockSignals(True); self.taomate_enabled.setChecked(False); self.taomate_enabled.blockSignals(False)
+                QMessageBox.information(self, "TaoMate-RefVSR", str(exc))
+        self._sync_taomate(); self.save_last()
+
+    def _sync_taomate(self, *_):
+        if not hasattr(self, "taomate_row"): return
+        native = self.inference_engine.currentIndex() == 1
+        active = native and self.taomate_enabled.isChecked()
+        self.taomate_row.setVisible(native)
+        self.taomate_scale.setVisible(active); self.taomate_result.setVisible(active)
+        if active:
+            w,h = self._current_resolution(); scale = int(self.taomate_scale.currentData())
+            self.taomate_result.setText(f"Output: {w*scale} × {h*scale} ({h*scale}p)")
+
+    def _sync_tela_engine(self, *_):
+        native = self.inference_engine.currentIndex() == 1
+        self._sync_taomate()
+        self.tela_note.setVisible(native); self.tela_spark.setVisible(native); self.tela_update_btn.setVisible(native)
+        if hasattr(self,"ref_size"):
+            self.ref_size.setEnabled(not native)
+        if hasattr(self,"scheduler"):
+            # Native schedule is a Tela-only choice, using the existing dropdown.
+            idx=self.scheduler.findText("native")
+            if native and idx<0: self.scheduler.addItem("native")
+            elif not native and idx>=0:
+                if self.scheduler.currentIndex()==idx: self.scheduler.setCurrentText("simple")
+                self.scheduler.removeItem(idx)
+        if hasattr(self,"install_minimax"): self._refresh_bootstrap_button()
+        # Do not change saved Comfy values when switching engines.
+        for name in ("sage_attention_enabled", "sol_attention_enabled", "sla_attention_enabled", "spectrum_enabled", "comfy_kitchen_enabled"):
+            widget = getattr(self, name, None)
+            if widget is not None: widget.setEnabled(not native)
+
+    def _tela_backend(self):
+        # Load the FrameVision-owned adapter, not an identically named module from another tool.
+        path = ROOT / "runtime" / "fv_tela" / "backend.py"
+        spec = importlib.util.spec_from_file_location("framevision_tela_backend", path)
+        if spec is None or spec.loader is None: raise RuntimeError("Tela adapter is missing.")
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        return module
+
+    def _install_tela_for_job(self, B, mode, checkpoint, text, missing):
+        current = getattr(self, "_tela_install_proc", None)
+        if current is not None and current.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(self, "Tela", "Tela installation is already running."); return
+        detail = "\n".join(item[2] for item in missing)
+        if QMessageBox.question(self, "Install Tela", "Install the native engine and only the missing compatible models?\n\n" + (detail or "Engine only") + "\n\nEngine files are stored in models/tela. Model downloads can be large. Tela is downloaded from its official GitHub release; the upstream license applies.", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes: return
+        # Use the running FrameVision portable interpreter, not a new environment.
+        py = Path(sys.executable)
+        if py.name.lower() == "pythonw.exe" and py.with_name("python.exe").is_file(): py = py.with_name("python.exe")
+        if py.name.lower() != "python.exe":
+            py = PYTHON
+        if not py.is_file(): raise RuntimeError("FrameVision portable Python was not found.")
+        p = QProcess(self); self._tela_install_proc = p
+        p.setProgram(str(py)); p.setWorkingDirectory(str(ROOT))
+        p.setArguments(["-u", str(B.HOME / "backend.py"), "--prepare", mode, checkpoint, text])
+        p.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        log = LOG_DIR / ("tela_install_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".log")
+        self.gen.setEnabled(False); self.status.setText("Installing Tela — see log")
+        def drain():
+            data = bytes(p.readAllStandardOutput()).decode("utf-8", errors="replace")
+            if data:
+                try:
+                    with log.open("a", encoding="utf-8") as f: f.write(data)
+                except OSError: pass
+                self.append_log(data)
+                lines=[line.strip() for line in data.replace("\r","\n").splitlines() if line.strip()]
+                if lines: self.status.setText("Installing Tela — " + lines[-1][:120])
+        def finish(code, status):
+            drain(); self._tela_install_proc = None; self.gen.setEnabled(True); p.deleteLater()
+            ok = code == 0 and status == QProcess.ExitStatus.NormalExit
+            self.status.setText("Tela ready — click Generate" if ok else "Tela installation failed")
+            if not ok and not self._closing: QMessageBox.warning(self, "Tela installation", "Installation failed. See:\n" + str(log))
+        def failed(error):
+            if error == QProcess.ProcessError.FailedToStart:
+                self._tela_install_proc = None; self.gen.setEnabled(True); self.status.setText("Tela installer could not start"); p.deleteLater()
+        p.readyReadStandardOutput.connect(drain); p.finished.connect(finish); p.errorOccurred.connect(failed); p.start()
 
     def _create_generation_batch(self):
-        if self.mode.currentIndex() != 2:
+        if getattr(self, "_batch_submitting", False):
             return
-        dialog = BatchBuilderDialog(self, PRESET_DIR, self._queue_created_generation_batch)
-        dialog.exec()
+        BatchBuilderDialog(self, PRESET_DIR, self._queue_created_generation_batch).exec()
 
     def _queue_created_generation_batch(self, specs):
         return self._queue_generation_batch_specs(specs, ROOT)
 
     def _import_generation_batch(self):
-        if self.mode.currentIndex() != 2:
+        if getattr(self, "_batch_submitting", False):
             return
-        from runtime.minimax_batch_import import parse_file
-        selected, _ = QFileDialog.getOpenFileName(
-            self, "Import generation batch", _dialog_start_dir("generation_batch", fallback=ROOT),
-            "Batch files (*.txt *.json)")
+        history = PRESET_DIR / "minimax_batch_history.json"
+        start = str(PRESET_DIR if PRESET_DIR.is_dir() else ROOT)
+        try:
+            previous = json.loads(history.read_text(encoding="utf-8")).get("folder", "")
+            if previous and Path(previous).is_dir():
+                start = previous
+        except Exception:
+            pass
+        selected, _ = QFileDialog.getOpenFileName(self, "Import generation batch", start,
+                                                  "Batch files (*.txt *.json)")
         if not selected:
             return
-        _remember_dialog_folder("generation_batch", selected)
         try:
+            from runtime.minimax_batch_import import parse_file
             specs = parse_file(selected)
         except Exception as exc:
             QMessageBox.warning(self, "Batch import failed", str(exc))
             return
+        try:
+            PRESET_DIR.mkdir(parents=True, exist_ok=True)
+            history.write_text(json.dumps({"folder": str(Path(selected).parent)}, indent=2), encoding="utf-8")
+        except OSError:
+            pass
         self._queue_generation_batch_specs(specs, Path(selected).parent)
 
-    def _generation_notice(self, level, title, message):
-        if getattr(self, "_codex_automation", False):
-            raise ValueError(f"{title}: {message}")
-        return getattr(QMessageBox, level)(self, title, message)
-
-    def _init_codex_bridge(self):
-        from runtime.codex_bridge import MAILBOX, atomic_json
-        MAILBOX.mkdir(parents=True, exist_ok=True)
-        self._codex_lock = QLockFile(str(MAILBOX / "owner.lock"))
-        self._codex_lock.setStaleLockTime(0)
-        if not self._codex_lock.tryLock(0):
-            self.append_log("[Codex] Another GrizzlyMax instance owns the automation bridge.\n")
-            return
-        self._codex_session = uuid.uuid4().hex
-        self._codex_active = None
-        self._codex_heartbeat = 0
-        self._codex_timer = QTimer(self)
-        self._codex_timer.setInterval(150)
-        self._codex_timer.timeout.connect(self._codex_tick)
-        self._codex_timer.start()
-        atomic_json(MAILBOX / "session.json", {"id":self._codex_session, "heartbeat":time.time(), "pid":os.getpid()})
-
-    @staticmethod
-    def _codex_job_summary(job):
-        keys = ("id", "job_number", "render_number", "job_type", "state", "phase", "output", "mode_name",
-                "resolution", "frames", "steps", "seed", "actual_seed", "progress", "error", "continue_from_job_id", "vsr_after_job_id")
-        return {key:job.get(key) for key in keys}
-
-    def _codex_reply(self, request_id, result):
-        from runtime.codex_bridge import atomic_json, receipt
-        atomic_json(receipt(request_id), {"request_id":request_id, **result})
-
-    def _codex_finish_batch(self, error=None):
-        state = self._codex_active
-        self._codex_active = None
-        self._codex_defer_start = False
-        jobs = [{**self._codex_job_summary(j), "settings":j.get("settings", {})} for j in self.queue_jobs if j.get("id") in state["ids"]]
-        # Native queue saving catches disk errors; verify the receipt against disk.
-        try:
-            persisted = json.loads(QUEUE_FILE.read_text(encoding="utf-8")) if jobs else {"jobs":[]}
-            ids = {j.get("id") for j in persisted["jobs"]}
-            if not set(state["ids"]).issubset(ids) or len(jobs) != len(state["ids"]):
-                raise RuntimeError("Some accepted jobs are not in the persisted queue.")
-        except Exception as exc:
-            error = (str(error) + "; " if error else "") + f"Queue persistence verification failed: {exc}"
-        self._codex_reply(state["id"], {"ok":not bool(error), "requested":len(state["prepared"]),
-            "queued_generation_jobs":state["index"], "jobs":jobs, "notes":state["notes"],
-            "error":str(error) if error else None})
-        self.status.setText(f"Codex: queued {state['index']} of {len(state['prepared'])} generation jobs")
-        if not self._closing:
-            self._start_next_pending()
-
-    def _codex_batch_step(self):
-        state = self._codex_active
-        if state["index"] >= len(state["prepared"]):
-            self._codex_finish_batch(); return
-        settings = state["prepared"][state["index"]]
-        current = copy.deepcopy(self.settings_dict())
-        before = {j.get("id") for j in self.queue_jobs}
-        error = None
-        prior_subjects = getattr(self, "_timeline_ref_audio_subjects", [])
-        prior_forced = getattr(self, "_timeline_forced_continue_from_job_id", None)
-        self._codex_automation = True
-        self._codex_skip_unload = state["index"] > 0
-        try:
-            self.apply_settings(settings)
-            self._timeline_ref_audio_subjects = list(settings.get("audio_subjects", []))
-            # Continue from the preceding generation in this batch, never an intervening VSR job.
-            if settings.get("continue_last_result") and state.get("last_generation_id"):
-                self._timeline_forced_continue_from_job_id = state["last_generation_id"]
-            self.generate()
-        except Exception as exc:
-            error = str(exc)
-        finally:
-            new = [j for j in self.queue_jobs if j.get("id") not in before]
-            state["ids"].extend(j["id"] for j in new)
-            if new and state.get("dreamverse"):
-                for job in new:
-                    job["dreamverse_request_id"] = state["id"]
-                self._save_queue_state()
-            generation = next((j for j in new if j.get("mode") in (0,1,2) and not j.get("job_type")), None)
-            if generation:
-                state["index"] += 1
-                state["last_generation_id"] = generation["id"]
-            self._timeline_ref_audio_subjects = prior_subjects
-            self._timeline_forced_continue_from_job_id = prior_forced
-            try:
-                self.apply_settings(current)
-            finally:
-                self._codex_automation = False
-                self._codex_skip_unload = False
-        if error or not generation:
-            self._codex_finish_batch(f"Job {state['index'] if generation else state['index']+1}: {error or 'No generation job was queued.'}")
-        elif state["index"] >= len(state["prepared"]):
-            self._codex_finish_batch()
-
-    def _codex_tick(self):
-        from runtime.codex_bridge import MAILBOX, atomic_json, read_json, receipt
-        if self._closing:
-            return
-        now = time.time()
-        if now - self._codex_heartbeat > 2:
-            try:
-                atomic_json(MAILBOX / "session.json", {"id":self._codex_session,"heartbeat":now,"pid":os.getpid()})
-                self._codex_heartbeat = now
-            except OSError as exc:
-                self.append_log(f"[Codex] Heartbeat write failed: {exc}\n")
-                self._codex_heartbeat = now
-        # Do not run automation inside a nested Qt modal event loop.
-        if QApplication.activeModalWidget() is not None or getattr(self, "_codex_busy", False):
-            return
-        self._codex_busy = True
-        request_id = None
-        try:
-            if self._codex_active is not None:
-                self._codex_batch_step(); return
-            requests = MAILBOX / "requests"
-            requests.mkdir(exist_ok=True)
-            for path in sorted(requests.glob("*.json"), key=lambda p:p.stat().st_mtime):
-                request_id = uuid.UUID(path.stem).hex
-                # Claim first. A crash after claim has an unknown outcome; never replay it.
-                claimed = MAILBOX / "claimed" / path.name
-                claimed.parent.mkdir(exist_ok=True)
-                if claimed.exists() or receipt(request_id).exists():
-                    path.unlink(missing_ok=True); continue
-                os.replace(path, claimed)
-                request = read_json(claimed)
-                if request.get("id") != request_id or request.get("session") != self._codex_session:
-                    self._codex_reply(request_id, {"ok":False,"error":"Expired or invalid bridge session; request was not executed."}); return
-                action = request.get("action")
-                if action == "status":
-                    self._codex_reply(request_id, {"ok":True,"jobs":[self._codex_job_summary(j) for j in self.queue_jobs]})
-                elif action == "settings":
-                    self._codex_reply(request_id, {"ok":True,"settings":self.settings_dict()})
-                elif isinstance(action, str) and action.startswith("dreamverse-"):
-                    if not EXPERIMENTAL_DREAMVERSE_SWITCH:
-                        raise ValueError("Dreamverse is disabled by the experimental dreamverse switch.")
-                    from runtime.dreamverse.queue import handle
-                    handle(self, request, RESOLUTION_PRESETS, WIDESCREEN_21_9_PRESETS, FRAME_PRESETS)
-                elif action in ("validate-batch", "enqueue-batch"):
-                    specs = request["specs"]
-                    if not isinstance(specs, list) or not specs:
-                        raise ValueError("Batch must contain at least one job.")
-                    for index, spec in enumerate(specs, 1):
-                        _batch_normalize_spec(spec, index)
-                    _, prepared, notes = self._prepare_generation_batch(specs, Path(request["source_dir"]), allow_all_modes=True)
-                    if action == "validate-batch":
-                        self._codex_reply(request_id, {"ok":True,"requested":len(prepared),"notes":notes,"prepared":prepared,"validation":"Preflight only; native generation checks run on enqueue."})
-                    else:
-                        self._codex_active = {"id":request_id,"prepared":prepared,"notes":notes,"index":0,"ids":[]}
-                        self._codex_defer_start = True
-                elif action == "upscale":
-                    source = Path(request["source"])
-                    if not source.is_file():
-                        raise ValueError(f"Source video not found: {source}")
-                    probe = subprocess.run([str(ffmpeg_tool_path("ffprobe.exe")), "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "json", str(source)], capture_output=True, text=True, timeout=15, check=True)
-                    stream = json.loads(probe.stdout)["streams"][0]
-                    before = {j.get("id") for j in self.queue_jobs}
-                    self._codex_automation = True
-                    try:
-                        if not self._enqueue_timeline_vsr({"source":str(source),"scale":request["scale"],"engine":request["engine"],"width":stream["width"],"height":stream["height"]}):
-                            raise ValueError("Upscale request rejected; check engine and scale.")
-                    finally:
-                        self._codex_automation = False
-                    jobs = [self._codex_job_summary(j) for j in self.queue_jobs if j.get("id") not in before]
-                    persisted = {j.get("id") for j in json.loads(QUEUE_FILE.read_text(encoding="utf-8"))["jobs"]}
-                    ok = bool(jobs) and all(j["id"] in persisted for j in jobs)
-                    self._codex_reply(request_id, {"ok":ok,"jobs":jobs,"error":None if ok else "Queue persistence could not be verified."})
-                else:
-                    raise ValueError(f"Unknown bridge action: {action}")
+    def _batch_resolution_settings(self, spec, settings):
+        # Resolve against FrameVision's *current* preset tables (not old GrizzlyMax sizes).
+        resolution = spec.get("resolution")
+        width, height = spec.get("width"), spec.get("height")
+        if resolution is not None:
+            value = str(resolution).lower().replace(" ", "").replace("×", "x")
+            shortcuts = {"320p": (576, 320), "384p": (736, 384), "448p": (832, 448),
+                         "480p": (832, 480), "544p": (960, 544), "576p": (1024, 576),
+                         "640p": (1152, 640), "704p": (1280, 704), "720p": (1280, 704),
+                         "768p": (1344, 768), "896p": (1600, 896), "1080p": (1920, 1088)}
+            if width is not None or height is not None:
+                raise ValueError("Choose resolution or width/height, not both.")
+            if resolution in RESOLUTION_PRESETS:
+                settings["resolution"] = resolution
                 return
-        except Exception as exc:
-            if self._codex_active is not None:
-                self._codex_finish_batch(exc)
-            elif request_id:
-                self._codex_reply(request_id, {"ok":False,"error":str(exc)})
+            if resolution in WIDESCREEN_21_9_PRESETS:
+                settings.update(aspect="21:9", widescreen_quality=resolution)
+                return
+            if value in shortcuts:
+                # A quality label preserves the inherited aspect ratio.
+                for name, dims in RESOLUTION_PRESETS.items():
+                    if dims["16:9"] == shortcuts[value]:
+                        if settings["aspect"] == "21:9":
+                            raise ValueError("Choose a 21:9 resolution preset or specify a different aspect.")
+                        settings["resolution"] = name
+                        return
+            elif re.fullmatch(r"\d+x\d+", value):
+                width, height = map(int, value.split("x"))
+                # 1280x720 is the GUI's label for the native 1280x704 preset.
+                if (width, height) == (1280, 720):
+                    width, height = 1280, 704
             else:
-                self.append_log(f"[Codex] {exc}\n")
-        finally:
-            self._codex_busy = False
+                raise ValueError(f"Unsupported resolution: {resolution}")
+        if width is None and height is None:
+            return
+        if type(width) is not int or type(height) is not int:
+            raise ValueError("Both width and height must be integers.")
+        for name, dims in RESOLUTION_PRESETS.items():
+            for aspect, size in dims.items():
+                if size == (width, height):
+                    settings.update(resolution=name, aspect=aspect)
+                    return
+        for name, size in WIDESCREEN_21_9_PRESETS.items():
+            if size == (width, height):
+                settings.update(aspect="21:9", widescreen_quality=name)
+                return
+        raise ValueError(f"Resolution {width} x {height} is not an H3 preset.")
 
-    def _prepare_generation_batch(self, specs, source_dir, snapshot=None, allow_all_modes=False):
-        # Validate the *whole* file before adding any jobs. Every clip derives
-        # from this one frozen snapshot, never from the previous batch clip.
-        snapshot = copy.deepcopy(self.settings_dict()) if snapshot is None else copy.deepcopy(snapshot)
-        prepared = []
-        notes = []
-        for index, spec in enumerate(specs, 1):
-            if allow_all_modes:
-                for field, value in spec.items():
-                    if isinstance(snapshot.get(field), bool) and not isinstance(value, bool):
-                        raise ValueError(f"Job {index}: {field} must be true or false (JSON boolean).")
-            settings = copy.deepcopy(snapshot)
-            overrides = {k:v for k,v in spec.items() if k not in (
-                "name", "width", "height", "resolution", "audio_subject", "audio_subjects")}
-            if "mode" in overrides:
-                raw = str(overrides["mode"]).lower()
-                overrides["mode"] = ({"t2va": 0, "fl2va": 1, "ref2va": 2,
-                    "text to video": 0, "image to video": 1, "reference to video": 2}
-                    .get(raw, overrides["mode"]))
-                overrides["mode"] = int(overrides["mode"])
-                if overrides["mode"] not in (0, 1, 2):
-                    raise ValueError(f"Job {index}: unsupported mode {spec['mode']}")
-            if not allow_all_modes and int(overrides.get("mode", 2)) != 2:
-                raise ValueError(f"Job {index}: batch generation currently supports Ref2VA only.")
-            overrides.setdefault("mode", 2)
-            settings.update(overrides)
-            # Every batch item is independent. Only non-reference generation
-            # settings inherit the frozen GUI snapshot. Never reuse stale
-            # images, video, audio, RefMods or their enable switches.
-            for key in ("ref_images", "ref_videos", "ref_audios", "refmods", "refpacks"):
-                settings[key] = copy.deepcopy(spec.get(key, []))
-            settings["lock_source_audio"] = bool(spec.get("lock_source_audio", False))
-            settings["refpacks"] = []
-            settings["refmod_qwen_vision"] = bool(spec.get("refmod_qwen_vision", False))
-            settings["t2va_use_refmods"] = bool(spec.get("t2va_use_refmods", False))
-            # No lingering standalone first/last frames or continuation
-            # sources either; they must be explicitly requested per job.
-            for key in ("first", "last", "continue_video"):
-                settings[key] = spec.get(key, "")
-            for key in ("continue_last_result", "glue_results",
-                        "continue_audio_memory", "latent_continuation",
-                        "combine_frames_latent"):
-                settings[key] = bool(spec.get(key, False))
-            # Relative media paths are resolved beside the imported file.
-            for key in ("ref_images", "ref_videos", "ref_audios", "refmods"):
-                if key in spec:
-                    settings[key] = [str((source_dir / p).resolve()) if not Path(p).is_absolute()
-                                     and not re.match(r"^[A-Za-z]:[\\/]", p) else p
-                                     for p in settings[key]]
-            for key in ("first", "last", "continue_video", "hybrid_model", "output_folder", "fl2va_model", "ref2va_model", "text_encoder_model", "video_vae_model", "audio_vae_model"):
-                if spec.get(key):
-                    path = Path(str(spec[key]))
-                    settings[key] = str((source_dir / path).resolve()) if not path.is_absolute() else str(path)
-            if "loras" in spec:
-                if not isinstance(spec["loras"], list):
-                    raise ValueError(f"Job {index}: loras must be a list.")
-                for lora in settings["loras"]:
-                    path = Path(lora["path"])
-                    lora["path"] = str((source_dir / path).resolve()) if not path.is_absolute() else str(path)
-            self._batch_resolution_settings(spec, settings)
-            if "frames" in spec:
-                requested = int(spec["frames"])
-                if requested > NORMAL_FRAME_MAX and "experimental_long_duration" not in spec:
+    def _prepare_generation_batch(self, specs, source_dir, snapshot=None):
+        """Freeze one baseline; prepare the entire import before submitting jobs."""
+        from runtime.minimax_batch_import import normalize_spec
+        snapshot = copy.deepcopy(self.settings_dict() if snapshot is None else snapshot)
+        prepared, notes = [], []
+        source_dir = Path(source_dir)
+        meta = {"name", "width", "height", "resolution", "audio_subject",
+                "audio_subjects", "inherit_references"}
+        media_lists = {"ref_images": 9, "ref_videos": 3, "ref_audios": 3, "refmods": 8, "refpacks": 25}
+        media_scalars = ("first", "last", "continue_video")
+        media_flags = ("lock_source_audio", "refmod_qwen_vision", "t2va_use_refmods",
+                       "continue_last_result", "glue_results", "continue_audio_memory")
+        path_fields = (*media_scalars, "output_folder", "hybrid_model", "fl2va_model",
+                       "ref2va_model", "text_encoder_model", "video_vae_model", "audio_vae_model")
+
+        def resolve(value):
+            if not isinstance(value, str):
+                raise ValueError("Expected a text file path.")
+            if not value:
+                return ""
+            p = Path(value).expanduser()
+            return str(p if p.is_absolute() else (source_dir / p).resolve())
+
+        for index, raw in enumerate(specs, 1):
+            try:
+                spec = normalize_spec(copy.deepcopy(raw), index)
+                settings = copy.deepcopy(snapshot)
+                if not spec.get("inherit_references", False):
+                    # Structured production jobs must not accidentally pick up stale input.
+                    for key in media_lists:
+                        settings[key] = []
+                    for key in media_scalars:
+                        settings[key] = ""
+                    for key in media_flags:
+                        settings[key] = False
+                    settings["ref_audio_subjects"] = [0, 0, 0]
+                for key, value in spec.items():
+                    if key in meta:
+                        continue
+                    if key not in snapshot:
+                        raise ValueError(f"{key} is not supported by this FrameVision version.")
+                    if isinstance(snapshot[key], bool) and type(value) is not bool:
+                        raise ValueError(f"{key} must be a JSON boolean.")
+                    if key == "mode":
+                        if isinstance(value, str):
+                            value = {"t2va": 0, "text2va": 0, "text to video": 0, "fl2va": 1,
+                                     "image to video": 1, "ref2va": 2, "reference to video": 2,
+                                     "text to video (t2va)": 0, "image / continue video (fl2va)": 1,
+                                     "reference to video (ref2va)": 2}.get(value.strip().lower(), value)
+                        if type(value) is not int or value not in (0, 1, 2):
+                            raise ValueError("Invalid mode; use t2va, fl2va or ref2va.")
+                    elif key == "inference_engine":
+                        if isinstance(value, str):
+                            value = {"tela": 1, "comfy": 0, "python": 0, "comfy / python": 0,
+                                     "tela — native cuda": 1}.get(value.strip().lower(), value)
+                        if type(value) is not int or value not in (0, 1):
+                            raise ValueError("Invalid inference_engine; use Tela or Comfy.")
+                    elif key in media_lists:
+                        value = [resolve(p) for p in value]
+                    elif key in path_fields:
+                        value = resolve(value)
+                    elif isinstance(snapshot[key], int) and not isinstance(snapshot[key], bool):
+                        if type(value) is not int:
+                            raise ValueError(f"{key} must be an integer.")
+                    elif isinstance(snapshot[key], float):
+                        if type(value) not in (int, float) or not math.isfinite(value):
+                            raise ValueError(f"{key} must be a finite number.")
+                    elif isinstance(snapshot[key], str) and not isinstance(value, str):
+                        raise ValueError(f"{key} must be text.")
+                    settings[key] = value
+
+                if "name" in spec and "output_name" not in spec:
+                    if not isinstance(spec["name"], str):
+                        raise ValueError("name must be text.")
+                    settings["output_name"] = spec["name"]
+                if settings["aspect"] not in ("16:9", "9:16", "1:1", "21:9"):
+                    raise ValueError("Unsupported aspect ratio.")
+                self._batch_resolution_settings(spec, settings)
+                if settings["widescreen_quality"] not in WIDESCREEN_21_9_PRESETS:
+                    raise ValueError("Unsupported widescreen quality.")
+                requested = settings["frames"]
+                if type(requested) is not int or not 1 <= requested <= EXPERIMENTAL_FRAME_MAX:
+                    raise ValueError(f"frames must be between 1 and {EXPERIMENTAL_FRAME_MAX}.")
+                if "frames" in spec and requested > NORMAL_FRAME_MAX and "experimental_long_duration" not in spec:
                     settings["experimental_long_duration"] = True
-                presets = (EXPERIMENTAL_FRAME_PRESETS if settings.get("experimental_long_duration")
-                           else FRAME_PRESETS)
-                closest = min(presets, key=lambda n: (abs(n-requested), n))
-                settings["frames"] = closest
-                if closest != requested:
-                    notes.append(f"{index}: {requested} -> {closest} frames")
-            if "audio_subject" in spec:
-                settings["audio_subjects"] = [int(spec["audio_subject"])]
-            elif "audio_subjects" in spec:
-                settings["audio_subjects"] = [int(x) for x in spec["audio_subjects"]]
-            else:
-                settings["audio_subjects"] = []
-            # Explicit ref/audio lists replace, rather than append to, the
-            # snapshot. Existing GUI settings are inherited only when omitted.
-            if settings.get("lock_source_audio") and not settings.get("ref_audios"):
-                raise ValueError(f"Job {index}: exact audio is ON but Audio 1 is empty.")
-            for key in ("ref_images", "ref_videos", "ref_audios", "refmods"):
-                for file in settings.get(key, []):
-                    if not Path(file).is_file():
-                        raise ValueError(f"Job {index}: missing {key} file:\n{file}")
-            if len(settings.get("ref_images", [])) > 9 or len(settings.get("ref_videos", [])) > 3 or len(settings.get("ref_audios", [])) > 3:
-                raise ValueError(f"Job {index}: reference slot limit exceeded.")
-            if spec.get("name") and "output_name" not in spec:
-                settings["output_name"] = str(spec["name"])
-            if not settings.get("prompt", "").strip():
-                raise ValueError(f"Job {index}: empty prompt.")
-            if allow_all_modes:
-                if len(settings.get("refmods", [])) > 8:
-                    raise ValueError(f"Job {index}: at most 8 RefMods are supported.")
-                if len(settings.get("loras", [])) > len(self.lora_rows):
-                    raise ValueError(f"Job {index}: LoRA slot limit exceeded.")
-                for lora in settings.get("loras", []):
-                    if lora.get("path") and float(lora.get("strength", 1)) != 0 and not Path(lora["path"]).is_file():
-                        raise ValueError(f"Job {index}: missing LoRA: {lora['path']}")
-                for field, widget in (("steps", self.steps), ("seed", self.seed), ("cfg", self.cfg),
-                                      ("shift", self.shift), ("audio_shift", self.audio_shift)):
-                    if field in spec and not widget.minimum() <= float(settings[field]) <= widget.maximum():
-                        raise ValueError(f"Job {index}: {field} out of range ({widget.minimum()}–{widget.maximum()}).")
-                for field, options in (("sampler", SAMPLERS), ("scheduler", SCHEDULERS), ("aspect", ("16:9", "9:16", "1:1", "21:9")),
-                                       ("ref_size", ("match", "max")), ("generation_vsr_engine", ("nvidia_vsr", "relayvsr")),
-                                       ("widescreen_quality", WIDESCREEN_21_9_PRESETS)):
-                    if field in spec and settings[field] not in options:
-                        raise ValueError(f"Job {index}: unsupported {field}: {settings[field]}")
-                if "generation_vsr_scale" in spec and int(settings["generation_vsr_scale"]) not in ((1,2,3,4) if settings.get("generation_vsr_engine") == "relayvsr" else (1,2,3)):
-                    raise ValueError(f"Job {index}: unsupported upscale scale for selected engine.")
-                if settings.get("continue_video") and settings.get("continue_last_result"):
-                    raise ValueError(f"Job {index}: choose either a manual continuation video or Continue last result.")
+                if requested > NORMAL_FRAME_MAX and not settings["experimental_long_duration"]:
+                    raise ValueError("Long frame count requires experimental_long_duration.")
+                presets = EXPERIMENTAL_FRAME_PRESETS if settings["experimental_long_duration"] else FRAME_PRESETS
+                settings["frames"] = min(presets, key=lambda n: (abs(n-requested), n))
+                if settings["frames"] != requested:
+                    notes.append(f"{index}: {requested} → {settings['frames']} frames")
+                for key, widget in (("steps", self.steps), ("seed", self.seed), ("cfg", self.cfg),
+                                    ("shift", self.shift), ("audio_shift", self.audio_shift)):
+                    if not widget.minimum() <= settings[key] <= widget.maximum():
+                        raise ValueError(f"{key} outside {widget.minimum()}–{widget.maximum()}.")
+                if settings["sampler"] not in SAMPLERS or settings["scheduler"] not in SCHEDULERS + (["native"] if settings["inference_engine"] == 1 else []):
+                    raise ValueError("Unsupported sampler or scheduler.")
+                if settings["ref_size"] not in ("match", "max"):
+                    raise ValueError("ref_size must be match or max.")
+                if settings["taomate_scale"] not in (2, 3, 4):
+                    raise ValueError("taomate_scale must be 2, 3 or 4.")
+                if settings["continue_context_frames"] not in (22, 39, 56, 73, 90, 107):
+                    raise ValueError("Unsupported continuation context frame count.")
+                subjects = ([spec["audio_subject"]] if "audio_subject" in spec else
+                            spec.get("audio_subjects", [0, 0, 0] if "ref_audios" in spec else settings["ref_audio_subjects"]))
+                if len(subjects) > 3 or any(type(n) is not int or not 0 <= n <= 9 for n in subjects):
+                    raise ValueError("Audio subject mapping accepts up to 3 integers from 0 to 9.")
+                settings["ref_audio_subjects"] = list(subjects) + [0] * (3-len(subjects))
+                for key, limit in media_lists.items():
+                    if len(settings[key]) > limit:
+                        raise ValueError(f"{key} accepts at most {limit} files.")
+                if "loras" in spec:
+                    loras = spec["loras"]
+                    if not isinstance(loras, list) or len(loras) > len(self.lora_rows):
+                        raise ValueError("Invalid LoRA list or too many LoRAs.")
+                    resolved = []
+                    for lora in loras:
+                        if not isinstance(lora, dict) or set(lora) - {"path", "strength"} or "path" not in lora:
+                            raise ValueError("Each LoRA requires a path and optional strength.")
+                        strength = lora.get("strength", 1.0)
+                        if type(strength) not in (int, float) or not math.isfinite(strength) or not -10 <= strength <= 10:
+                            raise ValueError("Invalid LoRA strength.")
+                        resolved.append({"path": resolve(lora["path"]), "strength": float(strength)})
+                    settings["loras"] = resolved + [{"path": "", "strength": 1.0}] * (len(self.lora_rows)-len(resolved))
+                for lora in settings["loras"]:
+                    if lora["path"] and lora["strength"] != 0 and not Path(lora["path"]).is_file():
+                        raise ValueError(f"Missing LoRA: {lora['path']}")
                 mode = settings["mode"]
-                for key in ("first", "last", "continue_video"):
-                    if settings.get(key) and not Path(settings[key]).is_file():
-                        raise ValueError(f"Job {index}: missing {key}: {settings[key]}")
-                refs = any(settings.get(k) for k in ("ref_images", "ref_videos", "ref_audios"))
-                mods = bool(settings.get("refmods"))
-                if mode == 2 and (not (refs or mods) or (refs and mods)):
-                    raise ValueError(f"Job {index}: Ref2VA requires ordinary references or RefMods, not both.")
-                if mode == 0 and settings.get("t2va_use_refmods") and not mods:
-                    raise ValueError(f"Job {index}: T2VA RefMods enabled but none supplied.")
-                if mode == 1 and not any(settings.get(k) for k in ("first", "last", "continue_video", "continue_last_result")):
-                    raise ValueError(f"Job {index}: FL2VA requires visual input or continuation.")
-                if mode == 1 and settings.get("first") and (settings.get("continue_video") or settings.get("continue_last_result")):
-                    raise ValueError(f"Job {index}: first frame conflicts with continuation.")
-            prepared.append(settings)
+                if mode == 1:
+                    if not any(settings[k] for k in (*media_scalars, "continue_last_result")):
+                        raise ValueError("FL2VA needs a first/last image or continuation.")
+                    if settings["continue_video"] and settings["continue_last_result"]:
+                        raise ValueError("Choose one continuation source.")
+                    if settings["first"] and (settings["continue_video"] or settings["continue_last_result"]):
+                        raise ValueError("First frame conflicts with continuation.")
+                    if settings["glue_results"] and not (settings["continue_video"] or settings["continue_last_result"]):
+                        raise ValueError("Glue requires continuation.")
+                    for key in media_scalars:
+                        if settings[key] and not Path(settings[key]).is_file():
+                            raise ValueError(f"Missing {key}: {settings[key]}")
+                if mode == 2:
+                    if not any(settings[key] for key in media_lists):
+                        raise ValueError("Ref2VA needs at least one reference image/video/audio, RefMod or RefPack.")
+                    if settings["refmods"] and any(settings[k] for k in ("ref_images", "ref_videos", "ref_audios", "refpacks")):
+                        raise ValueError("Do not mix RefMods with normal references or RefPacks.")
+                    if settings["refpacks"] and settings["ref_videos"]:
+                        raise ValueError("RefPacks cannot be combined with raw reference videos.")
+                    if settings["lock_source_audio"] and not settings["ref_audios"]:
+                        raise ValueError("Exact source audio requires Audio 1.")
+                if mode == 0 and settings["t2va_use_refmods"] and not settings["refmods"]:
+                    raise ValueError("T2VA RefMods enabled without references.")
+                active_lists = media_lists if mode == 2 else ("refmods",) if mode == 0 and settings["t2va_use_refmods"] else ()
+                for key in active_lists:
+                    for p in settings[key]:
+                        if not Path(p).is_file():
+                            raise ValueError(f"Missing {key}: {p}")
+                if settings["inference_engine"] == 1:
+                    if not self._framevision_queue_mode():
+                        raise ValueError("Tela requires the shared FrameVision queue.")
+                    if settings["sampler"] != "euler" or settings["scheduler"] not in ("simple", "beta", "native"):
+                        raise ValueError("Tela requires Euler with Simple, Beta or Native scheduler.")
+                    if settings["frames"] > NORMAL_FRAME_MAX:
+                        raise ValueError("Tela supports at most 719 frames in this release.")
+                    if mode == 1 and (settings["continue_video"] or settings["continue_last_result"] or settings["glue_results"]):
+                        raise ValueError("Tela continuation/glue is not supported.")
+                    if mode == 0 and settings["t2va_use_refmods"] or mode == 2 and (settings["refmods"] or settings["refpacks"] or settings["lock_source_audio"] or any(settings["ref_audio_subjects"][:len(settings["ref_audios"])])):
+                        raise ValueError("This reference/voice configuration requires Comfy/Python.")
+                prepared.append(settings)
+            except Exception as exc:
+                raise ValueError(f"Job {index}: {exc}") from exc
+        if not prepared:
+            raise ValueError("Batch is empty.")
         return snapshot, prepared, notes
 
     def _queue_generation_batch_specs(self, specs, source_dir):
+        if getattr(self, "_batch_submitting", False):
+            return 0
         try:
             snapshot, prepared, notes = self._prepare_generation_batch(specs, source_dir)
-            summary = (f"Import {len(prepared)} generation jobs into the normal queue?\n\n"
-                       "Missing generation settings use the Generate tab values captured now.\n"
-                       "References, RefMods and exact-audio are cleared per job unless provided.")
-            if notes:
-                summary += "\n\nFrame normalization:\n" + "\n".join(notes[:10])
-                if len(notes) > 10:
-                    summary += f"\n... and {len(notes)-10} more"
-            if QMessageBox.question(self, "Import batch", summary,
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes) != QMessageBox.StandardButton.Yes:
-                return
-            added = 0
-            try:
-                for settings in prepared:
-                    # Reset to the frozen baseline between jobs, then apply this
-                    # clip's fully independent settings. Never mutate the job
-                    # dictionary to remove its audio subject metadata.
-                    self.apply_settings(snapshot)
-                    self.apply_settings(settings)
-                    self._timeline_ref_audio_subjects = list(settings.get("audio_subjects", []))
-                    before = len(self.queue_jobs)
-                    self.generate()  # existing native CLI/queue/RefMod/LoRA/VRAM path
-                    if len(self.queue_jobs) == before:
-                        break  # generation validation failed: never count it as queued
-                    added += 1
-            finally:
-                self._timeline_ref_audio_subjects = []
-                self.apply_settings(snapshot)
-                self.save_last()  # batch must not permanently change normal GUI settings
-            if added != len(prepared):
-                QMessageBox.warning(self, "Batch partially imported",
-                    f"Queued {added} of {len(prepared)} jobs. Import stopped after a job failed validation.")
-            else:
-                self.status.setText(f"Imported {added} batch jobs")
-            return added == len(prepared)
         except Exception as exc:
             QMessageBox.warning(self, "Batch import failed", str(exc))
-            return False
+            return 0
+        summary = (f"Add {len(prepared)} generation jobs to the current queue?\n\n"
+                   "Missing generation settings inherit the current GUI. Structured jobs clear "
+                   "unspecified media inputs; numbered prompt lists reuse current inputs.")
+        if notes:
+            summary += "\n\nFrame normalization:\n" + "\n".join(notes[:10])
+            if len(notes) > 10:
+                summary += f"\n... and {len(notes)-10} more"
+        if QMessageBox.question(self, "Import batch", summary,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes) != QMessageBox.StandardButton.Yes:
+            return 0
+        added = 0
+        failure = ""
+        progress = QProgressDialog("Preparing jobs…", "Stop adding jobs", 0, len(prepared),
+                                   QApplication.activeModalWidget() or self)
+        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        self._batch_submitting = True
+        self._batch_builder_unloaded = False
+        try:
+            for index, settings in enumerate(prepared, 1):
+                progress.setLabelText(f"Preparing job {index} of {len(prepared)}…")
+                progress.setValue(added)
+                if progress.wasCanceled():
+                    failure = "Stopped by user."
+                    break
+                self.apply_settings(settings, strict=True)
+                # Catch clamped/unsupported GUI settings instead of submitting a different job.
+                actual = self.settings_dict()
+                for key, value in settings.items():
+                    if key not in actual or key == "loras" or key == "output_name":
+                        continue
+                    if actual[key] != value:
+                        raise ValueError(f"Job {index}: {key} could not be applied ({value!r} → {actual[key]!r}).")
+                if actual["loras"] != settings["loras"]:
+                    raise ValueError(f"Job {index}: LoRA settings could not be applied.")
+                if not self.generate():
+                    failure = "Generation was not accepted. Check the preceding message."
+                    break
+                added += 1
+        except Exception as exc:
+            failure = str(exc)
+        finally:
+            restored = False
+            try:
+                self.apply_settings(snapshot, strict=True)
+                restored = True
+            except Exception as exc:
+                failure += f"\nCould not fully restore GUI settings: {exc}"
+            finally:
+                self._batch_submitting = False
+                self._batch_builder_unloaded = False
+                progress.close()
+            if restored:
+                try:
+                    self.save_last()
+                    self._save_lora_state()
+                except Exception as exc:
+                    failure += f"\nCould not save restored settings: {exc}"
+        self.status.setText(f"Added {added} of {len(prepared)} batch jobs")
+        if added != len(prepared) or failure:
+            QMessageBox.warning(self, "Batch incomplete",
+                f"Queued {added} of {len(prepared)} jobs.\n{failure}\n"
+                "Already queued jobs were kept. Retry only the remaining jobs.")
+        return added
+
+    def _generate_tela(self):
+        try:
+            if not self._framevision_queue_mode(): raise ValueError("Tela integration is currently available in FrameVision's shared queue only.")
+            B = self._tela_backend()
+            mode = self.mode.currentIndex(); native_mode = ("Text2VA", "FL2VA", "Ref2VA")[mode]
+            prompt = self.prompt.toPlainText().strip()
+            if not prompt: raise ValueError("Enter a prompt.")
+            if mode == 0 and self.t2va_use_refmods.isChecked(): raise ValueError("Text-to-video RefMods require Comfy/Python in this release.")
+            if mode == 1 and (self.continue_video.path() or self.continue_last_result.isChecked() or self.glue_results.isChecked()): raise ValueError("Video continuation and glue require Comfy/Python in this release. Tela supports first and last frame images.")
+            if mode == 2 and (self.refpacks.paths() or self.refmods.paths()): raise ValueError("RefPacks and RefMods require Comfy/Python in this release.")
+            if mode == 2 and (self.lock_source_audio.isChecked() or any(c.currentData() for c in self.ref_audio_subjects[:len(self.ref_audios.paths())])): raise ValueError("Exact audio locking and automatic voice mapping require Comfy/Python in this release. Ordinary audio references are supported.")
+            sampler = self.sampler.currentText()
+            if sampler != "euler": raise ValueError("This Tela integration currently supports Euler. Select Euler or switch to Comfy/Python.")
+            scheduler = self.scheduler.currentText().lower()
+            if scheduler not in ("simple", "beta", "native"): raise ValueError("Tela supports Native, Simple and Beta in this integration. Select one or switch to Comfy/Python.")
+            w,h = self._current_resolution(); frames = self._frame_count()
+            if w%32 or h%32: raise ValueError("Tela requires width and height divisible by 32.")
+            if frames==480: frames=481  # 20-second preset, snap to the native H3 frame grid.
+            if frames>719: raise ValueError("This Tela integration supports single-pass clips up to 719 frames; longer continuation/windowing is not yet integrated.")
+            if frames < 5 or (frames-5)%17: raise ValueError("Tela requires 17n+5 frames (e.g. 124, 243, 362, 481).")
+            if mode == 1 and not (self.first.path() or self.last.path()): raise ValueError("Select a first or last frame image.")
+            refs = self.ref_images.paths()+self.ref_videos.paths()+self.ref_audios.paths() if mode == 2 else []
+            if mode == 2 and not refs: raise ValueError("Add at least one reference.")
+            if any(not Path(x).is_file() for x in refs): raise ValueError("A reference file is missing.")
+            cp = (self._find_hybrid_checkpoint() if self.use_hybrid_model.isChecked() else (self.ref2va_model.path() if mode==2 else self.fl2va_model.path()))
+            if self.use_hybrid_model.isChecked() and not cp: raise ValueError("Select a Hybrid checkpoint first.")
+            if cp and Path(cp).is_dir():
+                candidates=[str(x) for x in B.checkpoint_candidates([cp]) if B.checkpoint_info(x)[0] and not ('fl2va' in x.name.lower() and mode==2 or 'ref2va' in x.name.lower() and mode!=2)]
+                if not candidates: raise ValueError("No candidate checkpoint in the selected folder.")
+                if len(candidates)==1: cp=candidates[0]
+                else:
+                    cp, accepted=QInputDialog.getItem(self,"Tela checkpoint","Select the exact checkpoint",candidates,0,False)
+                    if not accepted: return
+                (self.ref2va_model if mode==2 else self.fl2va_model).edit.setText(cp)
+            cp = str(Path(cp).resolve()) if cp else B.native_checkpoint(native_mode)
+            hint, label, documented = B.checkpoint_info(cp)
+            if not hint: raise ValueError("Tela cannot determine this checkpoint's quantization. Choose a known INT4 or INT8 checkpoint.")
+            if hint in ("nvfp4", "nvfp4a8"): raise ValueError("Native NVFP4 requires Blackwell; this first integration supports INT4/INT8/BF16 video checkpoints.")
+            name=Path(cp).name.lower()
+            if ('ref2va' in name and mode!=2) or ('fl2va' in name and mode==2) or 'h3-image' in name or 'h3_image' in name:
+                raise ValueError("The selected checkpoint does not match the video generation mode.")
+            loras = [(row.path(), float(strength.value())) for row,strength in self.lora_rows if row.path() and float(strength.value())!=0]
+            if any(not Path(path).is_file() for path,_ in loras): raise ValueError("A selected LoRA is missing.")
+            text = B.native_text()
+            selected_text = self.text_encoder_model.path()
+            if selected_text:
+                chosen = Path(selected_text).resolve()
+                for q,name in (("w4a8",B.FILES[1][2]),("int8","text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors")):
+                    if chosen.name.casefold() == Path(name).name.casefold() and B.valid_model(chosen):
+                        text=q
+                        B.ensure_local_model(name)
+            missing = B.needed_models(native_mode, cp, text)
+            try: B.exe(); engine_ready=True
+            except FileNotFoundError: engine_ready=False
+            if missing or not engine_ready or (B.HOME/"bin").is_dir() or (B.HOME/"cache").is_dir():
+                self._install_tela_for_job(B,native_mode,cp,text,missing); return
+            # Cache the user's explicit approval of experimental checkpoint paths for this session.
+            if not documented and cp not in getattr(self,"_tela_approved_checkpoints",set()):
+                if QMessageBox.question(self,"Tela checkpoint compatibility",label+". Tela may reject this checkpoint at load time. Try it?",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes: return
+                self._tela_approved_checkpoints = getattr(self,"_tela_approved_checkpoints",set()) | {cp}
+            # Native codec selection is intentionally separate from Python model overrides.
+            self.tela_note.setText("Tela: " + Path(cp).name + " · " + text.upper() + " text / INT8 VAE · automatic VRAM. Native reference sizing; Python codec overrides do not apply.")
+            if mode == 2 and self.ref_remove_backgrounds.isChecked() and self.ref_images.paths():
+                prepared=[]; notes=[]
+                for source in self.ref_images.paths():
+                    key=hashlib.sha256(str(Path(source).resolve()).casefold().encode("utf-8")).hexdigest()[:16]
+                    images, info = _prepare_ref2va_reference_images([source], self.current_output_dir()/"_ref2va_reference_cutouts"/key)
+                    prepared.extend(images); notes.extend(info)
+                refs = prepared + self.ref_videos.paths() + self.ref_audios.paths()
+                if notes: self.append_log("\n".join(notes)+"\n")
+            out = self.make_output_path(mode); base=out; n=2; used=self._framevision_reserved_outputs()
+            use_taomate = self.taomate_enabled.isChecked()
+            if use_taomate:
+                scale = int(self.taomate_scale.currentData())
+                final = out.with_name(out.stem + f"_taomate_{scale}x" + out.suffix)
+                while final.exists() or str(final.resolve()).lower() in used:
+                    out = base.with_name(f"{base.stem}_{n:03d}{base.suffix}"); n += 1
+                    final = out.with_name(out.stem + f"_taomate_{scale}x" + out.suffix)
+                # The generic queue reserves the final path, not intermediate outputs.
+                out = out.with_name(out.stem + "_source_" + uuid.uuid4().hex[:8] + out.suffix)
+            else:
+                while out.exists() or str(out.resolve()).lower() in used:
+                    out=base.with_name(f"{base.stem}_{n:03d}{base.suffix}"); n+=1
+            cfg=dict(mode=native_mode, checkpoint=cp, ref_checkpoint=cp, prompt=prompt, width=w,height=h,frames=frames,steps=self.steps.value(), seed=self.seed.value() if self.seed.value()>=0 else B.secrets.randbelow(self.seed.maximum()+1),cfg=self.cfg.value(),shift=f"{self.shift.value():g}/{self.audio_shift.value():g}", scheduler=scheduler.title(),sampler=sampler,quant=hint,experimental_checkpoint=True, text_quant=text, first=self.first.path() if mode==1 else "",last=self.last.path() if mode==1 else "",references=refs,lora=loras[0][0] if loras else "",ref_lora=loras[0][0] if loras else "",lora_strength=loras[0][1] if loras else 1.0,extra_loras=loras[1:],window=0,cache="reuse",output=str(out.parent),output_file=str(out),spark=self.tela_spark.isChecked())
+            cmd, out, seed = B.command(cfg)
+            self._unload_prompt_builder_llm_for_generation()
+            native_env=B.env(cfg)
+            overrides={k:native_env[k] for k in ("TELA_MODELS","COMFYUI_MODELS","TELA_CACHE","TELA_OUTPUT_DIR","NO_COLOR","TELA_OVERWRITE","PATH")}
+            job=dict(id=uuid.uuid4().hex,mode=mode,mode_name="Tela / "+self.mode.currentText(),model_label=Path(cp).name,output=str(out),seed=seed,frames=frames,steps=self.steps.value(),resolution=f"{w} × {h}",prompt=prompt,args=cmd,native_tela=True,native_env=overrides,lanczos_scale_2x=False)
+            if use_taomate:
+                settings = self._taomate_settings(B, cp, mode, w, h, seed, final.parent)
+                py = Path(sys.executable)
+                if py.name.lower() == "pythonw.exe": py = py.with_name("python.exe")
+                if not py.is_file(): raise ValueError("Portable Python executable missing.")
+                wrapper = ROOT / "runtime" / "fv_tela" / "minimax_taomate.py"
+                if not wrapper.is_file(): raise ValueError("MiniMax TaoMate runtime missing. Reinstall this patch.")
+                # Store long prompts and references in a JSON file instead of exceeding
+                # Windows' command-line length limit. Retain the spec for queue retries.
+                specs = ROOT / "presets" / "setsave" / "minimax_taomate_jobs"
+                specs.mkdir(parents=True, exist_ok=True)
+                spec_path = specs / (job["id"] + ".json")
+                spec = dict(command=list(map(str,cmd)), source=str(out), final=str(final),
+                            env=overrides, settings=settings)
+                spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+                try:
+                    from helpers import queue_adapter as qa
+                    payload = dict(cmd=[str(py), "-u", str(wrapper), str(spec_path)], cwd=str(ROOT),
+                        env=overrides, output=str(final), outfile=str(final), out_file=str(final),
+                        out_dir=str(final.parent), label="MiniMax H3 + TaoMate", model="MiniMax H3 + TaoMate",
+                        model_label="MiniMax H3 + TaoMate", engine="tool", category="video", minimax_taomate=True,
+                        prompt=prompt, frames=frames, num_frames=frames, steps=self.steps.value()+2,
+                        width=w*scale, height=h*scale, resolution=f"{w*scale} × {h*scale}", seed=seed)
+                    qid=qa.enqueue_external(payload)
+                    if not qid: raise RuntimeError("FrameVision queue did not accept the TaoMate job.")
+                except Exception:
+                    spec_path.unlink(missing_ok=True)
+                    raise
+            else:
+                qid=self._enqueue_framevision_minimax_job(job)
+            self.save_last()
+            self.status.setText(f"{'MiniMax + TaoMate' if use_taomate else 'Tela'} job added to FrameVision queue ({qid}, {frames} frames)")
+            return True
+        except Exception as exc:
+            QMessageBox.warning(self,"Tela generation",str(exc))
 
     def generate(self):
-        from runtime.platos_key.config import donor_size, adapter_path, TOKENIZER_DIR, TOKENIZER_FILES
-        size = donor_size(self.text_encoder_model.path())
-        proc = getattr(self, "_plato_download_proc", None)
-        if proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
-            self._generation_notice("warning", "Plato's Key", "Wait for encoder preparation to finish, then generate."); return
-        from runtime.platos_key.config import missing_dependencies
-        if size and missing_dependencies(size):
-            self._plato_existing_selected(self.text_encoder_model.path()); return
+        if self.inference_engine.currentIndex() == 1:
+            return self._generate_tela()
         prompt=self.prompt.toPlainText().strip()
-        if not prompt: self._generation_notice("warning", "Prompt required","Enter a prompt before adding the job to the queue."); return
-        if not PYTHON.is_file(): self._generation_notice("critical", "Environment missing",f"Missing {PYTHON}"); return
-        mode=self.mode.currentIndex(); w,h=self._current_resolution(); frames=self._frame_count()
+        if not prompt: QMessageBox.warning(self,"Prompt required","Enter a prompt before adding the job to the queue."); return
+        if not PYTHON.is_file(): QMessageBox.critical(self,"Environment missing",f"Missing {PYTHON}"); return
+        missing = self._minimax_missing_backend_files()
+        if missing:
+            self._refresh_bootstrap_button()
+            QMessageBox.warning(self, "MiniMax H3 backend missing",
+                                "Use Install / Repair MiniMax H3. Missing files include:\n" + "\n".join(missing[:8]))
+            return
+        mode=self.mode.currentIndex()
+        hybrid_checkpoint = ""
+        if self.use_hybrid_model.isChecked():
+            hybrid_checkpoint = self._find_hybrid_checkpoint()
+            if not hybrid_checkpoint:
+                QMessageBox.critical(
+                    self,
+                    "Hybrid model not found",
+                    "Use hybrid model is enabled, but no usable hybrid .safetensors checkpoint was found.\n\nSelect the exact file in Hybrid checkpoint, or leave that field blank to use automatic hybrid discovery under models\\minimax_h3."
+                )
+                return
+        w,h=self._current_resolution(); frames=self._frame_count()
         long_mode = self.experimental_long_duration.isChecked()
         max_frames = EXPERIMENTAL_FRAME_MAX if long_mode else NORMAL_FRAME_MAX
         if frames > max_frames:
-            self._generation_notice("critical", "Invalid frames", f"Maximum frame count for the selected mode is {max_frames} ({max_frames / 24.0:.2f} seconds at 24 FPS)."); return
+            QMessageBox.critical(self, "Invalid frames", f"Maximum frame count for the selected mode is {max_frames} ({max_frames / 24.0:.2f} seconds at 24 FPS)."); return
         # Generation always gets first claim on VRAM. If the integrated Prompt Builder
         # currently has a local LLM loaded, unload it exactly like its Settings button.
-        if not getattr(self, "_codex_skip_unload", False):
-            self._unload_prompt_builder_llm_for_generation()
+        self._unload_prompt_builder_llm_for_generation()
         t2va_refmod_test = bool(mode == 0 and self.t2va_use_refmods.isChecked())
-        script="helpers/generate_ref.py" if (mode == 2 or t2va_refmod_test) else "helpers/generate.py"
+        script="helpers/generate_ref.py" if mode == 2 or t2va_refmod_test else "helpers/generate.py"
+        mods = self.refmods.paths() if mode == 2 or t2va_refmod_test else []
+        packs = self.refpacks.paths() if mode == 2 else []
+        pack_visual_count = 0
+        if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "RefPacks busy", "Finish RefPack creation first."); return
+        if packs:
+            try:
+                from helpers.refpacks import plan, expand, header
+                if mods or self.ref_videos.paths(): raise ValueError("Clear RefMods and raw videos before using RefPacks.")
+                plan(packs, prompt, self.refpack_auto_outfit.isChecked(), self.refpack_raw.isChecked(), len(self.ref_images.paths()), 0, len(self.ref_audios.paths()))
+                pack_visual_count = sum(e['kind'] in ('image','video') for p in expand(packs) for e in header(p)[1])
+                if any(c.currentData() for c in self.ref_audio_subjects[:len(self.ref_audios.paths())]):
+                    raise ValueError("Use explicit audio tags in the prompt with RefPacks; set automatic voice mapping to Generic audio.")
+                if self.lock_source_audio.isChecked():
+                    raise ValueError("Exact source audio locking with RefPacks is not yet validated. Disable it for this job.")
+            except Exception as exc:
+                QMessageBox.warning(self, "Invalid RefPacks", str(exc)); return
+        if t2va_refmod_test and not mods:
+            QMessageBox.warning(self, "RefMods required", "Select a saved RefMod or disable the T2VA option."); return
+        if mods and mode == 2 and (self.ref_images.paths() or self.ref_videos.paths() or self.ref_audios.paths()):
+            QMessageBox.warning(self, "RefMod test mode", "Clear ordinary image, video and audio references before using RefMods."); return
+        if any(not Path(p).is_file() for p in mods):
+            QMessageBox.warning(self, "RefMod missing", "One or more selected RefMod files do not exist."); return
+        if getattr(self, "_refmod_creation", None) is not None and self._refmod_creation.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self, "RefMod creation busy", "Finish RefMod creation before generating."); return
         for row, strength in self.lora_rows:
             lp = row.path()
             if lp and float(strength.value()) != 0.0 and not Path(lp).is_file():
-                self._generation_notice("critical", "LoRA missing", f"Selected LoRA file was not found:\n{lp}"); return
+                QMessageBox.critical(self, "LoRA missing", f"Selected LoRA file was not found:\n{lp}"); return
         args=[script,"--width",str(w),"--height",str(h),"--frames",str(frames),"--steps",str(self.steps.value()),"--cfg",str(self.cfg.value()),"--shift",str(self.shift.value()),"--audio-shift",str(self.audio_shift.value()),"--seed",str(self.seed.value()),"--sampler",self.sampler.currentText(),"--scheduler",self.scheduler.currentText(),"--prompt",prompt]
+        if packs:
+            for pack in packs: args += ["--refpack", pack]
+            if self.refpack_raw.isChecked(): args += ["--refpack-raw"]
+            if not self.refpack_auto_outfit.isChecked(): args += ["--refpack-no-auto-outfit"]
+        if mods:
+            for modpath in mods: args += ["--refmod", modpath]
+            if self.refmod_qwen_vision.isChecked(): args += ["--refmod-qwen-vision"]
+            if t2va_refmod_test: args += ["--t2va-refmods"]
         if long_mode:
             args += ["--experimental-long-duration"]
-        continue_last=False; continue_from_job_id=None; continue_from_job_number=None; manual_continue_video=""; glue_results=False; continue_audio_memory=False; latent_continuation=False; combine_frames_latent=False
+        continue_last=False; continue_from_job_id=None; continue_from_job_number=None; manual_continue_video=""; glue_results=False; continue_audio_memory=False
         if mode==1:
             continue_last=self.continue_last_result.isChecked()
             glue_results=self.glue_results.isChecked()
-            latent_continuation=bool(self.latent_continuation.isChecked())
-            combine_frames_latent=bool(latent_continuation and self.combine_frames_latent.isChecked())
+            continue_audio_memory=bool(continue_last and self.continue_audio_memory.isChecked())
             manual_continue_video="" if continue_last else self.continue_video.path()
-            # The visible UI allows audio memory for manual Continuation Video too.
-            # Previously this silently became False unless Continue last was ON.
-            continue_audio_memory=bool((continue_last or manual_continue_video) and self.continue_audio_memory.isChecked())
             if (manual_continue_video or continue_last) and self.first.path():
-                self._generation_notice("warning", "Conflicting FL2VA inputs","Continue Video already supplies the first-frame boundary. Clear the separate First frame."); return
+                QMessageBox.warning(self,"Conflicting FL2VA inputs","Continue Video already supplies the first-frame boundary. Clear the separate First frame."); return
             if self.first.path(): args += ["--first-frame",self.first.path()]
             if self.last.path(): args += ["--last-frame",self.last.path()]
             if manual_continue_video and not Path(manual_continue_video).is_file():
-                self._generation_notice("warning", "Video missing","The selected Continue video file does not exist."); return
+                QMessageBox.warning(self,"Video missing","The selected Continue video file does not exist."); return
             if continue_last:
-                forced_id=getattr(self, "_timeline_forced_continue_from_job_id", None)
-                previous=(self._job_by_id(forced_id) if forced_id else self._latest_non_cancelled_queue_job())
+                previous=self._latest_framevision_minimax_job() if self._framevision_queue_mode() else self._latest_non_cancelled_queue_job()
                 if previous is None:
-                    self._generation_notice("warning", "No previous queue job","Continue last result needs an earlier non-cancelled queue job to continue from. Add or finish a source job first."); return
+                    QMessageBox.warning(self,"No previous queue job","Continue last result needs an earlier non-cancelled MiniMax queue job to continue from. Add or finish a source job first."); return
                 if previous.get("state")=="failed":
-                    self._generation_notice("warning", "Previous job failed","The latest non-cancelled queue job failed and continuation stops there. Remove the failed job or run a new successful source job first."); return
-                if previous.get("state")=="finished" and not Path(previous.get("output","")).is_file():
-                    self._generation_notice("warning", "Previous output missing","The latest non-cancelled queue job is finished but its output file is missing."); return
+                    QMessageBox.warning(self,"Previous job failed","The latest non-cancelled MiniMax queue job failed and continuation stops there. Remove the failed job or run a new successful source job first."); return
+                if previous.get("state")=="finished":
+                    pa = previous.get("args") or {}
+                    prev_output = previous.get("produced") or previous.get("output") or pa.get("outfile") or pa.get("out_file")
+                    if not prev_output or not Path(str(prev_output)).is_file():
+                        QMessageBox.warning(self,"Previous output missing","The latest non-cancelled MiniMax queue job is finished but its output file is missing."); return
                 continue_from_job_id=previous.get("id")
-                continue_from_job_number=previous.get("job_number")
+                continue_from_job_number=previous.get("job_number") or previous.get("id")
             if glue_results and not (manual_continue_video or continue_last):
-                self._generation_notice("warning", "Glue source required","Glue results requires either a selected Continue video or Continue last result."); return
+                QMessageBox.warning(self,"Glue source required","Glue results requires either a selected Continue video or Continue last result."); return
             if not self.first.path() and not self.last.path() and not manual_continue_video and not continue_last:
-                self._generation_notice("warning", "Visual input required","Choose a first frame, last frame, Continue video, or Continue last result for FL2VA."); return
-        elif mode == 0 and t2va_refmod_test:
-            # Keep pure T2VA unchanged unless the user opted into RefMod testing.
-            # Reuse the validated Ref2VA conditioning worker: this is text-prompt
-            # generation with saved refs, not a new native T2VA sampling path.
-            mods = self.refmods.paths()
-            if not mods:
-                self._generation_notice("warning", "T2VA RefMods required", "Select at least one saved RefMod or disable the T2VA RefMod test option.")
-                return
-            for modpath in mods:
-                if not Path(modpath).is_file():
-                    self._generation_notice("warning", "RefMod missing", f"Cannot find the selected RefMod:\n{modpath}")
-                    return
-                args += ["--refmod", modpath]
-            if self.refmod_qwen_vision.isChecked():
-                args += ["--refmod-qwen-vision"]
-            args += ["--t2va-refmods"]
+                QMessageBox.warning(self,"Visual input required","Choose a first frame, last frame, Continue video, or Continue last result for FL2VA."); return
         elif mode==2:
-            packs = self.refpacks.paths()
-            if packs:
+            prepared_ref_images = self.ref_images.paths()
+            if self.ref_remove_backgrounds.isChecked() and self.ref_images.paths():
                 try:
-                    from helpers.refpacks import plan
-                    if self.refmods.paths() or self.ref_videos.paths(): raise ValueError("Clear RefMods and raw videos before using RefPacks.")
-                    plan(packs, prompt, self.refpack_auto_outfit.isChecked(), self.refpack_raw.isChecked(), len(self.ref_images.paths()), 0, len(self.ref_audios.paths()))
+                    output_folder = self.output_folder.path() or str(DEFAULT_OUTPUT_DIR)
+                    prepared_ref_images, prep_notes = _prepare_ref2va_reference_images(self.ref_images.paths(), Path(output_folder) / "_ref2va_reference_cutouts")
+                    if prep_notes:
+                        self._append_filtered_log("\n".join(prep_notes), ["cutout", "background removal", "using original", "No MODNet", "helper unavailable"])
                 except Exception as exc:
-                    self._generation_notice("warning", "Invalid RefPacks", str(exc)); return
-                for pack in packs: args += ["--refpack", pack]
-                if self.refpack_raw.isChecked(): args += ["--refpack-raw"]
-                if not self.refpack_auto_outfit.isChecked(): args += ["--refpack-no-auto-outfit"]
-            refs=packs+self.ref_images.paths()+self.ref_videos.paths()+self.ref_audios.paths()+self.refmods.paths()
-            if self.refmods.paths() and (self.ref_images.paths() or self.ref_videos.paths() or self.ref_audios.paths()):
-                self._generation_notice("warning", "RefMod test mode", "For the first experimental RefMod integration, clear ordinary image/video/audio references. Mixing them changes Qwen reference numbering and is not validated yet.")
-                return
-            if not refs: self._generation_notice("warning", "Reference required","Add at least one Ref2VA reference."); return
-            for modpath in self.refmods.paths():
-                if not Path(modpath).is_file():
-                    self._generation_notice("warning", "RefMod missing", f"Cannot find the selected RefMod:\n{modpath}")
-                    return
-                args += ["--refmod", modpath]
-            if self.refmods.paths() and self.refmod_qwen_vision.isChecked():
-                args += ["--refmod-qwen-vision"]
+                    prepared_ref_images = self.ref_images.paths()
+                    self.append_log(f"Ref background removal warning: {exc}\n")
+            refs=prepared_ref_images+self.ref_videos.paths()+self.ref_audios.paths()+mods+packs
+            if not refs: QMessageBox.warning(self,"Reference required","Add at least one Ref2VA reference."); return
             args += ["--ref-image-size",self.ref_size.currentText()]
-            for pth in self.ref_images.paths(): args += ["--ref-image",pth]
+            for pth in prepared_ref_images: args += ["--ref-image",pth]
             for pth in self.ref_videos.paths(): args += ["--ref-video",pth]
-            ref_audios = self.ref_audios.paths()
-            ref_audio_subjects = list(getattr(self, "_timeline_ref_audio_subjects", []) or [])
-            for ref_i, pth in enumerate(ref_audios):
+            for i, pth in enumerate(self.ref_audios.paths()):
                 args += ["--ref-audio", pth]
-                subject_n = int(ref_audio_subjects[ref_i]) if ref_i < len(ref_audio_subjects) else 0
-                if 1 <= subject_n <= 9:
-                    args += ["--ref-audio-subject", str(subject_n)]
+                subject_n = int(self.ref_audio_subjects[i].currentData() or 0) if i < len(self.ref_audio_subjects) else 0
+                if not packs: args += ["--ref-audio-subject", str(subject_n)]
             if self.lock_source_audio.isChecked():
-                if not ref_audios:
-                    self._generation_notice("warning", "Source audio required", "Use Audio 1 as exact source / output needs at least one standalone audio file in Audio slot 1.")
-                    return
+                if not self.ref_audios.paths():
+                    QMessageBox.warning(self, "Source audio required", "Use exact source/output needs at least one standalone audio file in Audio slot 1."); return
                 args += ["--lock-source-audio-index", "1"]
-        # RefMod T2VA uses the Ref2VA-conditioned diffusion checkpoint/worker.
-        # An enabled hybrid is passed to --ref2va-checkpoint, matching working Ref2VA.
-        args += self.model_override_args(2 if t2va_refmod_test else mode)
+        args += self.model_override_args()
         args += self.lora_args()
         if self.vram_manager_enabled.isChecked():
-            args += ["--vram-manager-auto" if self.vram_manager_auto_bypass.isChecked() else "--vram-manager"]
+            # Ref2VA conditioning grows sharply with the number of visual references.
+            # The runtime auto estimator currently accounts for that in the reference/text
+            # stages, but its diffusion estimate is resolution/frame based and can still
+            # select native diffusion after Qwen produced a very large conditioning tensor.
+            # On 24 GB cards this can cause WDDM spill and a severe sampling slowdown.
+            # Force full stage-aware residency protection for 4+ visual refs until the
+            # runtime estimator itself carries conditioning cost into the diffusion budget.
+            visual_ref_count = 0
+            if mode == 2:
+                visual_ref_count = len(prepared_ref_images) + len(self.ref_videos.paths()) + pack_visual_count
+            force_ref2va_vram_manager = (mode == 2 and visual_ref_count >= 4)
+            use_auto_vram = self.vram_manager_auto_bypass.isChecked() and not force_ref2va_vram_manager
+            args += ["--vram-manager-auto" if use_auto_vram else "--vram-manager"]
             args += ["--vram-residency-engine", str(self.vram_residency_engine.currentData() or "static"), "--vram-runtime-free-gb", str(self.vram_runtime_free.value()), "--vram-text-headroom-gb", str(self.vram_text_headroom.value()), "--vram-diffusion-headroom-gb", str(self.vram_diffusion_headroom.value()), "--vram-offload-chunk-mb", str(self.vram_offload_chunk.value()), "--vram-max-resident-weights-gb", str(self.vram_max_weights.value()), "--vram-block-check-interval", str(self.vram_block_interval.value()), "--vram-async-streams", str(self.vram_async_streams.value()), "--vram-video-vae-reserve-gb", str(self.vram_video_vae_reserve.value()), "--vram-audio-vae-reserve-gb", str(self.vram_audio_vae_reserve.value()), "--vram-residency-target-free-gb", str(self.vram_residency_target_free.value()), "--vram-residency-warmup-blocks", str(self.vram_residency_warmup.value()), "--vram-residency-refill-interval", str(self.vram_residency_refill_interval.value())]
             args += ["--vram-residency-fill" if self.vram_residency_fill.isChecked() else "--no-vram-residency-fill"]
         if self.spectrum_enabled.isChecked(): args += ["--spectrum"]
         if self.sage_attention_enabled.isChecked(): args += ["--sage-attention"]
         if self.sol_attention_enabled.isChecked(): args += ["--sol-attention"]
         if self.sla_attention_enabled.isChecked(): args += ["--sla-attention"]
+        if not self.comfy_kitchen_enabled.isChecked(): args += ["--disable-comfy-kitchen"]
         # Video-VAE tiling is independent from sampling-side VRAM Manager activation.
         # Keep the proven 256/128 defaults unless the user deliberately changes them for testing.
         tile_size = int(self.vram_video_vae_tile_size.value())
         tile_overlap = int(self.vram_video_vae_tile_overlap.value())
         if tile_overlap >= tile_size:
-            self._generation_notice("warning", "Invalid VAE tiling", "Video VAE tile overlap must be smaller than the tile size.")
+            QMessageBox.warning(self, "Invalid VAE tiling", "Video VAE tile overlap must be smaller than the tile size.")
             return
         args += ["--video-vae-tile-size", str(tile_size), "--video-vae-tile-overlap", str(tile_overlap)]
         if self.extended_logging.isChecked(): args += ["--extended-logging"]
@@ -9234,28 +6118,62 @@ exit /b %RC%
         # Queue jobs must never silently overwrite one another (or an existing clip), even when
         # the user entered a fixed output name. Preserve the requested base and add _002, _003...
         used={str(Path(j.get("output","")).resolve()).lower() for j in self.queue_jobs if j.get("output")}
+        if self._framevision_queue_mode():
+            used.update(self._framevision_reserved_outputs())
         base=out; n=2
         while out.exists() or str(out.resolve()).lower() in used:
             out=base.with_name(f"{base.stem}_{n:03d}{base.suffix}"); n+=1
         args += ["--output",str(out)]
         if self.use_hybrid_model.isChecked():
-            resolved_hybrid = self._resolve_hybrid_model_path(populate=True)
-            if resolved_hybrid is None:
-                self._generation_notice("critical", "Hybrid model missing", "Use hybrid model is enabled, but no compatible hybrid .safetensors checkpoint was found in the selected path or MiniMax model folders."); return
-            model_path = str(resolved_hybrid)
-            model_label = f"Hybrid: {resolved_hybrid.name}"
+            model_path = hybrid_checkpoint or self._find_hybrid_checkpoint()
+            model_label = f"Hybrid: {Path(model_path).name}" if model_path else "Hybrid model"
         else:
-            model_path=self.ref2va_model.path() if (mode==2 or t2va_refmod_test) else self.fl2va_model.path()
-            model_label=Path(model_path).name if model_path else ("Ref2VA-conditioned default" if (mode==2 or t2va_refmod_test) else "FL2VA default")
-        job={"id":uuid.uuid4().hex,"job_number":self._take_next_job_number(),"state":"pending","created_at":time.time(),"started_at":None,"finished_at":None,"elapsed":0,"mode":mode,"mode_name":("Text to video + RefMods (experimental)" if t2va_refmod_test else self.mode.currentText()),"model_label":model_label,"output":str(out),"seed":self.seed.value(),"actual_seed":None,"resolution":f"{w} × {h}","frames":frames,"steps":self.steps.value(),"prompt":prompt,"args":args,"progress":None,"phase":"Waiting","error":"","cancel_reason":"","settings":self.settings_dict(),"log_tail":"","continue_last_result":bool(continue_last),"continue_from_job_id":continue_from_job_id,"continue_from_job_number":continue_from_job_number,"manual_continue_video":manual_continue_video,"continue_context_frames":int(self.continue_context.currentData() or 90) if mode==1 else None,"glue_results":bool(glue_results),"continue_audio_memory":bool(continue_audio_memory),"latent_continuation":bool(latent_continuation),"combine_frames_latent":bool(combine_frames_latent)}
+            model_path=self.ref2va_model.path() if mode==2 or t2va_refmod_test else self.fl2va_model.path()
+            model_label=Path(model_path).name if model_path else ("Ref2VA INT4 (default)" if mode==2 or t2va_refmod_test else "FL2VA INT4 (default)")
+        job={"id":uuid.uuid4().hex,"job_number":self._take_next_job_number(),"state":"pending","created_at":time.time(),"started_at":None,"finished_at":None,"elapsed":0,"mode":mode,"mode_name":("Text to video + RefMods (experimental)" if t2va_refmod_test else self.mode.currentText()),"model_label":model_label,"output":str(out),"seed":self.seed.value(),"actual_seed":None,"resolution":f"{w} × {h}","frames":frames,"steps":self.steps.value(),"prompt":prompt,"args":args,"progress":None,"phase":"Waiting","error":"","cancel_reason":"","settings":self.settings_dict(),"log_tail":"","continue_last_result":bool(continue_last),"continue_from_job_id":continue_from_job_id,"continue_from_job_number":continue_from_job_number,"manual_continue_video":manual_continue_video,"continue_context_frames":int(self.continue_context.currentData() or 39) if mode==1 else None,"glue_results":bool(glue_results),"continue_audio_memory":bool(continue_audio_memory),"lanczos_scale_2x":False}
+        if self._framevision_queue_mode():
+            try:
+                qid = self._enqueue_framevision_minimax_job(job)
+            except Exception as exc:
+                QMessageBox.critical(self, "FrameVision queue", f"Could not add the MiniMax job to FrameVision queue:\n\n{exc}")
+                return
+            self.save_last()
+            self.status.setText(f"MiniMax job added to FrameVision queue ({qid})")
+            return True
         self.queue_jobs.append(job); self.save_last(); self._save_queue_state(); self._refresh_queue_views(); self.status.setText("Job added to queue")
-        if self.gen_vsr_toggle.isChecked():
-            scale = int(self.gen_vsr_scale.currentData() or 2)
-            # The source is not generated yet; the queue waits for this exact job to finish.
-            self._enqueue_timeline_vsr({"source": str(out), "scale": scale, "width": w,
-                                        "height": h, "vsr_after_job_id": job["id"],
-                                        "engine": self.gen_vsr_engine.currentData()})
         self._start_next_pending()
+        return True
+
+    def _apply_lanczos_scale_2x(self, output_path):
+        """Replace a completed MiniMax MP4 with a 2× Lanczos-scaled copy."""
+        src = Path(output_path or "")
+        if not src.is_file():
+            return False, f"Lanczos scaling source is missing: {src}"
+        ffmpeg = ffmpeg_tool_path("ffmpeg.exe")
+        if not ffmpeg or not Path(ffmpeg).is_file():
+            return False, "FFmpeg is not available for Lanczos scaling."
+        tmp = src.with_name(f".{src.stem}.lanczos2x.{uuid.uuid4().hex[:8]}.mp4")
+        cmd = [
+            str(ffmpeg), "-y", "-i", str(src),
+            "-map", "0:v:0", "-map", "0:a?",
+            "-vf", "scale=iw*2:ih*2:flags=lanczos",
+            "-c:v", "libx264", "-crf", "18", "-preset", "medium",
+            "-c:a", "copy", "-movflags", "+faststart", str(tmp),
+        ]
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            cp = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", creationflags=flags)
+            if cp.returncode != 0 or not tmp.is_file() or tmp.stat().st_size <= 0:
+                try: tmp.unlink(missing_ok=True)
+                except Exception: pass
+                tail = (cp.stdout or "").strip().splitlines()[-8:]
+                return False, "Lanczos scaling failed" + ((":\n" + "\n".join(tail)) if tail else ".")
+            os.replace(str(tmp), str(src))
+            return True, ""
+        except Exception as exc:
+            try: tmp.unlink(missing_ok=True)
+            except Exception: pass
+            return False, f"Lanczos scaling failed: {exc}"
 
     def _play_completed_result(self, job):
         if not job or job.get("state") != "finished":
@@ -9263,32 +6181,14 @@ exit /b %RC%
         path = Path(job.get("output", ""))
         if not path.is_file():
             return
-        # Results now always use the permanent global preview pane.  The separate
-        # Play result when finished toggle still controls whether this happens
-        # automatically; it no longer switches between embedded/system players.
-        self._load_preview(job, autoplay=True)
+        if self.play_result_queue_player.isChecked():
+            self.tabs.setCurrentIndex(2)
+            self._load_preview(job, autoplay=True)
+        else:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
 
     def _finished(self, code, status):
-        diagnostic_job = self._job_by_id(self.current_job_id) if self.current_job_id else None
-        if diagnostic_job and diagnostic_job.get("job_type") == "timeline_assembly":
-            self._assembly_trace(f"QPROCESS FINISHED job={diagnostic_job.get('job_number')} exit_code={code} status={status}")
         self._process_output()
-        # A successful process exit alone is not a successful RelayVSR render.
-        if (diagnostic_job and diagnostic_job.get("job_type") == "relayvsr"
-                and not self._termination_action and code in (0, 3)):
-            output = Path(str(diagnostic_job.get("output") or ""))
-            try:
-                valid_output = output.is_file() and output.stat().st_size >= 1024
-            except OSError:
-                valid_output = False
-            if not valid_output:
-                detail = (f"JOB_FAILED: RelayVSR process exited with code {code} but did not create a valid output MP4: "
-                          f"{output}. Check runtime/relayvsr/runner.py and the backend log.\n")
-                diagnostic_job["log_tail"] = (diagnostic_job.get("log_tail", "") + "\n" + detail)[-24000:]
-                self._write_job_log_file(detail)
-                self.append_log(detail)
-                code = 1
-        self._write_job_log_file("", final=True)
         if self._closing:
             self.proc=None; return
         job=self._job_by_id(self.current_job_id) if self.current_job_id else None; now=time.time()
@@ -9300,64 +6200,31 @@ exit /b %RC%
             elif self._termination_action=="cancel":
                 job["state"]="cancelled"; job["error"]=job.get("cancel_reason") or "Cancelled by user."
             elif code in (0,3) and Path(job.get("output","")).is_file():
-                job["state"]="finished"; job["phase"]="Finished"
-                job["clip_duration"] = None if job.get("job_type") == "h3_image" else self._probe_clip_duration(job.get("output"), job.get("frames"))
-                if job.get("job_type") in ("nvidia_vsr", "relayvsr") and job.get("timeline_clip_id") and getattr(self, "timeline_widget", None) is not None:
-                    if not self.timeline_widget.vsr_job_completed(job):
-                        self.append_log("[NVIDIA VSR] Output ready, but original Timeline project/clip is no longer active. Output preserved in output/nvidia_vsr.\n")
-                if job.get("job_type") == "beatsyncfx" and job.get("timeline_clip_id"):
-                    timeline = getattr(self, "timeline_widget", None)
-                    if timeline is None or not timeline.beatsync_job_completed(job):
-                        self.append_log("[BeatSyncFX] Render finished, but original Timeline project/clip is not active. File kept in output.\n")
-                if job.get("job_type") == "timeline_assembly":
-                    if getattr(self, "timeline_widget", None) is not None:
-                        self.timeline_widget.mark_assembly_finished(job.get("output"))
-                    self.status.setText(f"Timeline assembly finished: {Path(job.get('output','')).name}")
-                    self.append_log(f"=== TIMELINE ASSEMBLY FINISHED ===\n{job.get('output')}\n")
-                if self.play_result_finished.isChecked() or job.get("job_type") == "h3_image":
+                if bool(job.get("lanczos_scale_2x")):
+                    self.status.setText("Applying 2× Lanczos scaling…")
+                    self.append_log("Applying 2× Lanczos scaling to saved output…\n")
+                    ok, scale_error = self._apply_lanczos_scale_2x(job.get("output"))
+                    if not ok:
+                        job["state"]="failed"; job["error"]=scale_error; job["phase"]="Lanczos scaling failed"
+                    else:
+                        self.append_log("Lanczos scaling complete.\n")
+                        job["state"]="finished"; job["phase"]="Finished"
+                else:
+                    job["state"]="finished"; job["phase"]="Finished"
+                if job.get("state") == "finished":
+                    job["clip_duration"] = self._probe_clip_duration(job.get("output"), job.get("frames"))
+                if job.get("state") == "finished" and self.play_result_finished.isChecked():
                     play_finished_job = job
-                if job.get("telegram_chat_id") and hasattr(self, "telegram_send_results") and self.telegram_send_results.isChecked():
-                    if self.telegram_remote is not None:
-                        self.telegram_remote.send_result(str(job.get("telegram_chat_id")), str(job.get("output", "")), f"GrizzlyMax {self._job_number_text(job)} finished • {job.get('resolution','')}")
             else:
                 job["state"]="failed"; job["error"]=self._extract_failure_reason(job,code); job["phase"]="Failed"
-                if job.get("job_type") == "timeline_assembly" and getattr(self, "timeline_widget", None) is not None:
-                    self.timeline_widget.mark_assembly_failed(job.get("error") or "Assembly failed")
-        if job and job.get("job_type") == "timeline_assembly":
-            # Keep the concat recipe when a running assembly is explicitly requeued;
-            # it is needed for the next attempt. Terminal states can clean it up.
-            if job.get("state") in ("finished", "failed", "cancelled"):
-                concat = Path(str(job.get("timeline_assembly_concat") or ""))
-                try:
-                    if concat.is_file():
-                        concat.unlink()
-                except Exception:
-                    pass
-                if job.get("state") != "finished":
-                    try:
-                        partial = Path(str(job.get("output") or ""))
-                        if partial.is_file():
-                            partial.unlink()
-                    except Exception:
-                        pass
-            elif job.get("state") == "pending" and getattr(self, "timeline_widget", None) is not None:
-                self.timeline_widget.mark_assembly_queued(job.get("output"), job.get("id"))
-            if job.get("state") == "cancelled" and getattr(self, "timeline_widget", None) is not None:
-                self.timeline_widget.mark_assembly_failed("Cancelled")
-        if job and job.get("job_type") == "h3_image":
-            jid = str(job.get("id") or "")
-            if re.fullmatch(r"[0-9a-f]{32}", jid):
-                shutil.rmtree(Path(job["output"]).parent / (".h3_image_" + jid), ignore_errors=True)
-        finish_line=f"=== FINISHED: exit {code} ===\n"
-        try:
-            if self._active_log_file:
-                with Path(self._active_log_file).open('a', encoding='utf-8', errors='replace') as f:
-                    f.write(finish_line)
-        except Exception:
-            pass
-        self.append_log(finish_line); self.proc=None; self.current_job_id=None; self._termination_action=None; self.cancel.setEnabled(False); self._sync_main_generate_button()
+        effective_code = code
+        if job and job.get("state") == "failed" and code in (0,3):
+            effective_code = 2
+        finish_line=f"=== FINISHED: exit {effective_code} ===\n"
+        self._write_job_log_file(finish_line)
+        self.append_log(finish_line); self.proc=None; self.current_job_id=None; self._termination_action=None; self.cancel.setEnabled(False); self.gen.setEnabled(True)
         self._active_log_file=None
-        self.status.setText("Queue ready" if code in (0,3) else f"Job stopped/failed ({code})"); self._save_queue_state(); self._refresh_queue_views()
+        self.status.setText("Queue ready" if effective_code in (0,3) else f"Job stopped/failed ({effective_code})"); self._save_queue_state(); self._refresh_queue_views()
         if job and job.get("music_clip_job") and getattr(self, "music_clip_widget", None) is not None:
             try:
                 self.music_clip_widget.external_queue_updated(job)
@@ -9379,7 +6246,7 @@ exit /b %RC%
     def _restore_expected_maximized_state(self):
         """Undo accidental/programmatic restores while respecting the user."""
         self._window_state_guard_pending = False
-        if self._closing or self._user_window_size_override:
+        if self._embedded or self._closing or self._user_window_size_override:
             return
         state = self.windowState()
         if state & Qt.WindowState.WindowMinimized:
@@ -9388,7 +6255,7 @@ exit /b %RC%
             self.showMaximized()
 
     def changeEvent(self, event):
-        if event.type() == QEvent.Type.WindowStateChange:
+        if (not self._embedded) and event.type() == QEvent.Type.WindowStateChange:
             self._schedule_layout_refresh()
             state = self.windowState()
             minimized = bool(state & Qt.WindowState.WindowMinimized)
@@ -9413,286 +6280,25 @@ exit /b %RC%
 
         super().changeEvent(event)
 
-    # ------------------------------------------------------------------
-    # Telegram remote control (standalone GrizzlyMax queue only)
-    # ------------------------------------------------------------------
-    def _init_telegram_remote(self):
-        try:
-            self._telegram_config = load_telegram_config(TELEGRAM_CONFIG_FILE)
-        except Exception:
-            self._telegram_config = {}
-        cfg = dict(self._telegram_config or {})
-        if hasattr(self, "telegram_bot_token"):
-            self.telegram_bot_token.setText(str(cfg.get("bot_token") or ""))
-            self.telegram_allowed_users.setText(str(cfg.get("allowed_user_ids") or ""))
-            self.telegram_enabled.setChecked(bool(cfg.get("enabled", False)))
-            self.telegram_send_results.setChecked(bool(cfg.get("send_results", True)))
-        try:
-            self.telegram_remote = GrizzlyTelegramRemote(self, ROOT, self)
-            self.telegram_remote.statusChanged.connect(self._telegram_status_changed)
-        except Exception as exc:
-            self.telegram_remote = None
-            self._telegram_status_changed(f"Telegram unavailable: {exc}")
-            return
-        if bool(cfg.get("enabled", False)):
-            QTimer.singleShot(1200, self._telegram_connect_from_settings)
-
-    def _telegram_allowed_id_list(self):
-        raw = self.telegram_allowed_users.text() if hasattr(self, "telegram_allowed_users") else ""
-        return [x.strip() for x in re.split(r"[,;\s]+", str(raw or "")) if x.strip()]
-
-    def _save_telegram_settings(self, silent=False):
-        if not hasattr(self, "telegram_bot_token"):
-            return
-        cfg = {
-            "enabled": bool(self.telegram_enabled.isChecked()),
-            "bot_token": self.telegram_bot_token.text().strip(),
-            "allowed_user_ids": self.telegram_allowed_users.text().strip(),
-            "send_results": bool(self.telegram_send_results.isChecked()),
-        }
-        try:
-            save_telegram_config(TELEGRAM_CONFIG_FILE, cfg)
-            self._telegram_config = cfg
-            if not silent:
-                self._telegram_status_changed("Telegram settings saved.")
-        except Exception as exc:
-            self._telegram_status_changed(f"Could not save Telegram settings: {exc}")
-
-    def _telegram_connect_from_settings(self):
-        self._save_telegram_settings(silent=True)
-        if not bool(self.telegram_enabled.isChecked()):
-            self._telegram_status_changed("Telegram remote control is disabled.")
-            return
-        token = self.telegram_bot_token.text().strip()
-        allowed = self._telegram_allowed_id_list()
-        if not token:
-            self._telegram_status_changed("Telegram: enter a bot token first.")
-            return
-        if not allowed:
-            self._telegram_status_changed("Telegram: enter at least one allowed Telegram user ID.")
-            return
-        if self.telegram_remote is None:
-            self._telegram_status_changed("Telegram helper is unavailable.")
-            return
-        self._telegram_status_changed("Telegram: connecting…")
-        self.telegram_remote.start(token, allowed)
-
-    def _telegram_disconnect(self):
-        if self.telegram_remote is not None:
-            self.telegram_remote.stop()
-        self._telegram_status_changed("Telegram disconnected.")
-
-    def _telegram_status_changed(self, text):
-        msg = str(text or "Telegram")
-        if hasattr(self, "telegram_status"):
-            self.telegram_status.setText(msg)
-        try:
-            self.append_log(f"[Telegram] {msg}\n")
-        except Exception:
-            pass
-
-    def _telegram_queue_summary(self):
-        running = [j for j in self.queue_jobs if j.get("state") == "running"]
-        pending = [j for j in self.queue_jobs if j.get("state") == "pending"]
-        finished = [j for j in self.queue_jobs if j.get("state") == "finished"]
-        failed = [j for j in self.queue_jobs if j.get("state") == "failed"]
-        lines = [f"GrizzlyMax queue: {len(running)} running, {len(pending)} pending, {len(finished)} finished, {len(failed)} failed."]
-        for label, jobs in (("Running", running[:2]), ("Pending", pending[:5])):
-            if jobs:
-                lines.append(label + ":")
-                for j in jobs:
-                    pct = j.get("progress")
-                    progress = f" • {pct:.0f}%" if isinstance(pct, (int, float)) else ""
-                    lines.append(f"• {self._job_number_text(j)} {j.get('mode_name','MiniMax H3')} • {j.get('resolution','')} • {j.get('phase','')}{progress}")
-        return "\n".join(lines)
-
-    def _telegram_cancel_current(self):
-        running = next((j for j in self.queue_jobs if j.get("state") == "running"), None)
-        if running is not None and self.proc and self.proc.state() != QProcess.ProcessState.NotRunning:
-            label = self._job_number_text(running)
-            self._stop_running_job("cancel")
-            return f"Cancel requested for running GrizzlyMax {label}."
-        pending = next((j for j in self.queue_jobs if j.get("state") == "pending"), None)
-        if pending is not None:
-            pending["state"] = "cancelled"; pending["finished_at"] = time.time(); pending["phase"] = "Cancelled"
-            pending["error"] = "Cancelled from Telegram before start."
-            self._save_queue_state(); self._refresh_queue_views()
-            return "Cancelled pending GrizzlyMax job."
-        return "There is no running or pending GrizzlyMax job to cancel."
-
-    def _telegram_last_result(self):
-        jobs = [j for j in self.queue_jobs if j.get("state") == "finished" and Path(j.get("output", "")).is_file()]
-        if not jobs:
-            return ""
-        j = max(jobs, key=lambda x: float(x.get("finished_at") or x.get("created_at") or 0))
-        return str(j.get("output") or "")
-
-    @staticmethod
-    def _telegram_parse_resolution(text):
-        raw = str(text or "").lower().replace("×", "x").replace(" ", "")
-        if not raw or raw == "saved":
-            return None
-        aliases = {"320p": (576,320), "384p": (736,384), "448p": (832,448), "480p": (832,448),
-                   "544p": (960,544), "576p": (1024,576), "640p": (1152,640), "704p": (1280,704),
-                   "720p": (1280,704), "768p": (1344,768), "1080p": (1920,1088)}
-        if raw in aliases:
-            return aliases[raw]
-        m = re.search(r"(\d{3,4})x(\d{3,4})", raw)
-        return (int(m.group(1)), int(m.group(2))) if m else None
-
-    @staticmethod
-    def _telegram_parse_duration(text):
-        """Resolve Telegram seconds/frames to H3's native 17k+5 frame grid.
-
-        Bare numbers are interpreted as seconds. Explicit `frame`/`frames`/`f`
-        input is interpreted as a frame request. The result is always snapped to
-        the nearest MiniMax-valid frame count and automatically uses the long
-        duration grid when necessary.
-        """
-        raw = str(text or "").strip().lower().replace(',', '.')
-        if not raw:
-            raise ValueError('Send a duration such as `10`, `10s`, `243 frames`, or `saved`.')
-
-        is_frames = bool(re.search(r'\b(frame|frames)\b', raw)) or bool(re.fullmatch(r'\s*[-+]?\d+(?:\.\d+)?\s*f\s*', raw))
-        m = re.search(r'[-+]?\d+(?:\.\d+)?', raw)
-        if not m:
-            raise ValueError('Duration needs a number, for example `10s` or `243 frames`.')
-        value = float(m.group(0))
-        if value <= 0:
-            raise ValueError('Duration must be greater than zero.')
-
-        requested_frames = int(round(value)) if is_frames else int(round(value * 24.0))
-        all_presets = EXPERIMENTAL_FRAME_PRESETS
-        nearest = min(all_presets, key=lambda n: (abs(n - requested_frames), n))
-        # The experimental grid already ends at the app's supported 99.375 s cap.
-        if requested_frames > EXPERIMENTAL_FRAME_MAX:
-            nearest = EXPERIMENTAL_FRAME_MAX
-        elif requested_frames < FRAME_PRESETS[0]:
-            nearest = FRAME_PRESETS[0]
-
-        unit = 'frames' if is_frames else 'seconds'
-        return int(nearest), f'{value:g} {unit}'
-
-    def _telegram_apply_resolution_to_dict(self, d, text):
-        wh = self._telegram_parse_resolution(text)
-        if not wh:
-            return
-        w, h = wh
-        for label, pair in WIDESCREEN_21_9_PRESETS.items():
-            if tuple(pair) == (w, h):
-                d["aspect"] = "21:9"; d["widescreen_quality"] = label; return
-        for label, aspects in RESOLUTION_PRESETS.items():
-            for aspect, pair in aspects.items():
-                if tuple(pair) == (w, h):
-                    d["resolution"] = label; d["aspect"] = aspect; return
-        best = min(RESOLUTION_PRESETS.items(), key=lambda kv: abs(kv[1]["16:9"][0]-w) + abs(kv[1]["16:9"][1]-h))
-        d["resolution"] = best[0]; d["aspect"] = "16:9"
-
-    def _telegram_enqueue_generation(self, spec, chat_id):
-        before_ids = {str(j.get("id")) for j in self.queue_jobs}
-        snapshot = copy.deepcopy(self.settings_dict())
-        temp = copy.deepcopy(snapshot)
-        mode = max(0, min(2, int(spec.get("mode", 0))))
-        temp["mode"] = mode; temp["prompt"] = str(spec.get("prompt") or "").strip()
-        temp["first"] = ""; temp["last"] = ""; temp["continue_video"] = ""; temp["continue_last_result"] = False; temp["glue_results"] = False
-        temp["ref_images"] = []; temp["ref_videos"] = []; temp["ref_audios"] = []
-        attachments = list(spec.get("attachments") or [])
-        if mode == 1:
-            source = next((a for a in attachments if a.get("kind") in ("image", "video")), None)
-            if source is None:
-                return False, "No FL2VA image/video input was supplied.", None
-            if source.get("kind") == "image": temp["first"] = str(source.get("path") or "")
-            else: temp["continue_video"] = str(source.get("path") or "")
-        elif mode == 2:
-            temp["ref_images"] = [str(a.get("path")) for a in attachments if a.get("kind") == "image"][:9]
-            temp["ref_videos"] = [str(a.get("path")) for a in attachments if a.get("kind") == "video"][:3]
-            temp["ref_audios"] = [str(a.get("path")) for a in attachments if a.get("kind") == "audio"][:3]
-            if not (temp["ref_images"] or temp["ref_videos"] or temp["ref_audios"]):
-                return False, "No usable Ref2VA reference was supplied.", None
-            if temp.get("lock_source_audio") and not temp["ref_audios"]: temp["lock_source_audio"] = False
-        if str(spec.get("settings_mode") or "saved") == "custom":
-            self._telegram_apply_resolution_to_dict(temp, spec.get("resolution"))
-            if spec.get("seed") is not None: temp["seed"] = int(spec.get("seed"))
-            if spec.get("steps") is not None: temp["steps"] = int(spec.get("steps"))
-            if spec.get("frames") is not None:
-                resolved_frames = int(spec.get("frames"))
-                temp["frames"] = resolved_frames
-                temp["experimental_long_duration"] = bool(resolved_frames > NORMAL_FRAME_MAX)
-        try:
-            temp["refpacks"] = []  # Telegram does not yet select RefPacks
-            self.apply_settings(temp)
-            self.generate()
-            job = next((j for j in reversed(self.queue_jobs) if str(j.get("id")) not in before_ids), None)
-            if job is None:
-                return False, "GrizzlyMax did not add the Telegram request to the queue. Check the app for a validation message.", None
-            job["telegram_chat_id"] = str(chat_id); job["telegram_remote"] = True
-            self._save_queue_state(); self._refresh_queue_views()
-            job_frames = int(job.get("frames") or 0)
-            duration_text = f" • {job_frames / 24.0:.3f}s / {job_frames} frames" if job_frames else ""
-            return True, (f"Added GrizzlyMax job to the internal queue ({self._job_number_text(job)}).\n"
-                          f"{job.get('mode_name','MiniMax H3')} • {job.get('resolution','')}{duration_text} • {job.get('steps','?')} steps • seed {job.get('seed','?')}"), job
-        except Exception as exc:
-            return False, f"Could not queue Telegram generation: {exc}", None
-        finally:
-            try:
-                self.apply_settings(snapshot); self.save_last()
-            except Exception:
-                pass
-
     def closeEvent(self, e):
-        if self._ffmpeg_setup_proc and self._ffmpeg_setup_proc.state() != QProcess.ProcessState.NotRunning:
-            e.ignore(); return
-        if self._builder_shutdown_pending:
-            e.ignore()
-            return
-        if not self._closing and self.builder_port:
-            # Preserve the server's graceful shutdown path without a blocking
-            # HTTP call or nested event loop. Finish closing on reply/timeout.
-            self._closing = True
-            self._builder_shutdown_pending = True
-            self.builder_timer.stop()
-            for reply in tuple(self._builder_replies):
-                reply.abort()
-            def shutdown_finished(_ok, _payload):
-                self._builder_shutdown_pending = False
-                self.close()
-            self._builder_request(self.builder_port, '/api/shutdown', shutdown_finished,
-                                  b'{}', timeout=1000, allow_closing=True)
-            e.ignore()
-            return
+        self._leave_minimax_fullscreen()
         self._closing = True
-        self._queue_save_timer.stop()
-        self._save_queue_state()
-        self._log_flush_timer.stop()
-        self._flush_gui_log()
-        if hasattr(self, 'queue_timer'):
-            self.queue_timer.stop()
-        if hasattr(self, 'system_hud'):
-            self.system_hud.shutdown()
-        pack_proc = getattr(self, "_refpack_creation", None)
-        if pack_proc is not None and pack_proc.state() != QProcess.ProcessState.NotRunning:
-            pack_proc.kill(); pack_proc.waitForFinished(1500)
-        if getattr(self, "dreamverse_widget", None) is not None:
-            self.dreamverse_widget.stop()
-        if hasattr(self, "_codex_timer"):
-            self._codex_timer.stop()
-            try:
-                if self._codex_active is not None:
-                    self._codex_finish_batch("Application closed during batch submission.")
-                from runtime.codex_bridge import MAILBOX
-                (MAILBOX / "session.json").unlink(missing_ok=True)
-            except Exception as exc:
-                self.append_log(f"[Codex] Shutdown warning: {exc}\n")
-            finally:
-                self._codex_lock.unlock()
-        try:
-            if self.telegram_remote is not None:
-                self.telegram_remote.stop()
-        except Exception:
-            pass
+        install_proc=getattr(self,"_tela_install_proc",None)
+        if install_proc is not None and install_proc.state()!=QProcess.ProcessState.NotRunning:
+            pid=int(install_proc.processId())
+            if os.name=="nt" and pid: subprocess.run(["taskkill","/PID",str(pid),"/T","/F"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            else: install_proc.kill()
+            install_proc.waitForFinished(2000)
+        self._checkpoint_progress_timer.stop()
+        self._checkpoint_download_queue.clear()
+        self._aria2_pending_checkpoint_request = None
+        checkpoint_proc = self._checkpoint_download_proc
+        if checkpoint_proc is not None and checkpoint_proc.state() != QProcess.ProcessState.NotRunning:
+            checkpoint_proc.terminate()
+            if not checkpoint_proc.waitForFinished(1500):
+                checkpoint_proc.kill()
+                checkpoint_proc.waitForFinished(1500)
         self.save_last()
-        if getattr(self, "image_widget", None) is not None:
-            self.image_widget.save_timer.stop(); self.image_widget.save()
         if self.proc and self.proc.state() != QProcess.ProcessState.NotRunning:
             job=self._job_by_id(self.current_job_id)
             if job:
@@ -9701,38 +6307,18 @@ exit /b %RC%
             pid=int(self.proc.processId())
             if os.name=='nt' and pid: subprocess.run(["taskkill","/PID",str(pid),"/T","/F"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             else: self.proc.kill()
-        if self._checkpoint_download_proc is not None and self._checkpoint_download_proc.state() != QProcess.ProcessState.NotRunning:
-            self._checkpoint_download_proc.kill()
-            self._checkpoint_download_proc.waitForFinished(1500)
+        if getattr(self, "_refmod_creation", None) is not None and self._refmod_creation.state() != QProcess.ProcessState.NotRunning:
+            self._refmod_creation.kill(); self._refmod_creation.waitForFinished(2000)
+        if getattr(self, "_refpack_creation", None) is not None and self._refpack_creation.state() != QProcess.ProcessState.NotRunning:
+            self._refpack_creation.kill(); self._refpack_creation.waitForFinished(2000)
         self._stop_prompt_builder()
-        self._log_flush_timer.stop()
-        self._flush_gui_log()
         super().closeEvent(e)
 
 
 def main():
-    # Give the standalone GUI its own Windows taskbar identity instead of being
-    # grouped under python.exe / the generic Qt application icon.
-    if os.name == "nt":
-        try:
-            import ctypes
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                "GetGoingFast.GrizzlyMax.MiniMaxH3"
-            )
-        except Exception:
-            pass
-
     app = QApplication(sys.argv)
-    app.setApplicationName("minimax H3 Standalone")
-
-    app_icon = QIcon(str(APP_ICON)) if APP_ICON.is_file() else QIcon()
-    if not app_icon.isNull():
-        app.setWindowIcon(app_icon)
-
+    app.setApplicationName("MiniMax H3 INT4 Standalone")
     w = MainWindow()
-    if not app_icon.isNull():
-        w.setWindowIcon(app_icon)
-
     # Start in the state most users keep this control-heavy GUI in.  A later
     # manual restore/resize is respected by MainWindow.changeEvent().
     w.showMaximized()

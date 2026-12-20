@@ -1,5 +1,5 @@
 """Portable MiniMax H3 Image GUI — JSON persistence; no QSettings."""
-import sys, json, os, time, random, threading
+import sys, json, os, time, random, threading, inspect
 from pathlib import Path
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
@@ -13,6 +13,9 @@ from PySide6.QtGui import QPixmap, QDesktopServices, QIcon
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from runtime.h3_image.engine import Server, generate, installed_models, ensure_backend, H3Error
+
+_DETAIL_ARGS = {'enhanced_details', 'detail_influence'}
+_SUPPORTS_DETAILS = _DETAIL_ARGS.issubset(inspect.signature(generate).parameters)
 
 CFG = ROOT / 'presets' / 'setsave' / 'h3_image_settings.json'
 DEFAULT = {
@@ -189,13 +192,18 @@ class ImagePreviewDialog(QDialog):
 
 
 class GUI(QMainWindow):
-    def __init__(self, owner=None):
-        super().__init__(owner)
+    def __init__(self, owner=None, *, framevision_embedded=False, parent=None):
+        super().__init__(owner if owner is not None else parent)
         self.owner = owner
-        if owner is not None:
+        # A FrameVision Images page is embedded for layout only. It must keep
+        # the standalone action buttons and encoder controls, not pretend to
+        # be the MiniMax video GUI/queue owner.
+        self.framevision_embedded = bool(framevision_embedded)
+        self.compact_layout = owner is not None or self.framevision_embedded
+        if self.compact_layout:
             self.setWindowFlags(Qt.WindowType.Widget)
         self.d = read_settings()
-        if owner is not None:
+        if owner is not None or self.framevision_embedded:
             self.d = embedded_settings(self.d)
         self.last_saved_state = None
         self.scanning_models = False
@@ -211,7 +219,7 @@ class GUI(QMainWindow):
         self.job_started = None
         self.current_job_desc = ''
         self.setWindowTitle('MiniMax H3 Image — GrizzlyMax')
-        if owner is None:
+        if not self.compact_layout:
             self.resize(1180, 830)
         else:
             self.setMinimumSize(0, 0)
@@ -225,6 +233,14 @@ class GUI(QMainWindow):
         self.save_timer.setSingleShot(True)
         self.save_timer.timeout.connect(self.save)
         QTimer.singleShot(250, self.scan_models)
+
+        # Fancy banner: shared working QLabel style and per-tab default palette.
+        try:
+            from helpers.fancy_banner import install_fancy_banner
+        except ModuleNotFoundError:
+            from fancy_banner import install_fancy_banner
+        install_fancy_banner(self, 'MiniMax H3 Image', 'images')
+        
 
     def hbox(self, *widgets):
         w = QWidget()
@@ -263,12 +279,18 @@ class GUI(QMainWindow):
         return self.hbox(e, b)
 
     def setup_ui(self):
+        container = QWidget()
+        root_layout = QVBoxLayout(container)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(8)
         tabs = QTabWidget()
-        if self.owner is not None:
+        self.tabs = tabs
+        if self.compact_layout:
             tabs.setUsesScrollButtons(True)
             tabs.setMinimumWidth(0)
             tabs.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
-        self.setCentralWidget(tabs)
+        root_layout.addWidget(tabs, 1)
+        self.setCentralWidget(container)
 
         # Main tab
         home = QWidget()
@@ -331,10 +353,22 @@ class GUI(QMainWindow):
             '4096 × 2304 16:9': (4096, 2304),
             '4096 × 3072 4:3': (4096, 3072),
             '4096 × 4096 Square': (4096, 4096),
+            '5120 × 2880 5K 16:9': (5120, 2880),
+            '6144 × 3456 6K 16:9': (6144, 3456),
+            '7168 × 4032 7K 16:9': (7168, 4032),
+            '7680 × 4320 8K UHD 16:9': (7680, 4320),
+            '8192 × 4608 8K 16:9': (8192, 4608),
             '864 × 1536 Portrait 9:16': (864, 1536),
             '1152 × 2048 Portrait 9:16': (1152, 2048),
             '1296 × 2304 Portrait 9:16': (1296, 2304),
             '1536 × 2736 Portrait 9:16': (1536, 2736),
+            '1728 × 3072 Portrait 9:16': (1728, 3072),
+            '2304 × 4096 Portrait 9:16': (2304, 4096),
+            '2880 × 5120 5K Portrait 9:16': (2880, 5120),
+            '3456 × 6144 6K Portrait 9:16': (3456, 6144),
+            '4032 × 7168 7K Portrait 9:16': (4032, 7168),
+            '4320 × 7680 8K UHD Portrait 9:16': (4320, 7680),
+            '4608 × 8192 8K Portrait 9:16': (4608, 8192),
             'Custom': None,
         }
         self.preset = Combo()
@@ -352,7 +386,7 @@ class GUI(QMainWindow):
         self.steps.setRange(1, 100)
         self.steps.setValue(6)
         self.steps.setToolTip('Sampling steps. Default: 6. Higher values are experimental.')
-        if self.owner is not None:
+        if self.compact_layout:
             v.addWidget(self.hbox(QLabel('Size'), self.preset))
             v.addWidget(self.hbox(QLabel('W'), self.w, QLabel('H'), self.h))
             v.addWidget(self.hbox(QLabel('Seed'), self.seed, QLabel('Steps'), self.steps))
@@ -370,24 +404,27 @@ class GUI(QMainWindow):
         v.addWidget(self.hbox(self.enhanced_details, QLabel('Influence'), self.detail_influence))
         v.addStretch(1)
 
-        self.go = QPushButton('Generate image')
+        self.go = QPushButton('Add to queue' if self.framevision_embedded else 'Generate image')
+        if self.framevision_embedded:
+            self.go.setToolTip('Add this H3 image job to the FrameVision queue.')
         self.go.setMinimumHeight(42)
         self.go.clicked.connect(self.generate)
+        self.queue_btn = QPushButton('Add to queue')
+        self.queue_btn.setToolTip('Add this H3 image job to the FrameVision queue.')
+        self.queue_btn.clicked.connect(self.add_to_queue)
         self.cancel = QPushButton('Stop waiting')
         self.cancel.setEnabled(False)
         self.cancel.clicked.connect(self.cancel_wait)
-        open_folder = QPushButton('Open output')
-        open_folder.clicked.connect(self.open_output)
-        action_row = self.hbox(self.go, self.cancel, open_folder)
-        v.addWidget(action_row)
-        if self.owner is not None: action_row.hide()
+        self.open_folder_btn = QPushButton('Open output folder')
+        self.open_folder_btn.clicked.connect(self.open_output)
 
         self.preview = QLabel('Image preview')
         self.preview.setAlignment(Qt.AlignCenter)
         self.preview.setMinimumHeight(190)
         self.preview.setStyleSheet('background-color:#23272b;color:#dddddd;border:1px solid #555;')
         v.addWidget(self.preview, 3)
-        if self.owner is not None: self.preview.hide()
+        if self.owner is not None or self.framevision_embedded:
+            self.preview.hide()
         tabs.addTab(self.scroll(home), 'Generate / Edit')
 
         # Settings tab
@@ -395,12 +432,12 @@ class GUI(QMainWindow):
         s = QVBoxLayout(setup)
         group = QGroupBox('Model checkpoints')
         form = QFormLayout(group)
-        if self.owner is not None: form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        if self.compact_layout: form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         for key, title in [('diffusion', 'Diffusion checkpoint'), ('encoder', 'Text encoder'), ('vae', 'Image VAE')]:
             combo = Combo()
             combo.setEditable(False)
             combo.setInsertPolicy(QComboBox.NoInsert)
-            if self.owner is not None:
+            if self.compact_layout:
                 combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
                 combo.setMinimumContentsLength(12)
                 combo.setMinimumWidth(0)
@@ -424,7 +461,7 @@ class GUI(QMainWindow):
 
         advanced = QGroupBox('Performance and composition')
         af = QFormLayout(advanced)
-        if self.owner is not None: af.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        if self.compact_layout: af.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.lowvram = QCheckBox('Low VRAM mode (slower, less memory)')
         self.smart_framing = QCheckBox('Smart reference framing' if self.owner is not None else 'Expand references toward output shape (helps 1:1 → 16:9)')
         self.smart_framing.setToolTip('Expand references toward output shape to reduce cropping.')
@@ -434,7 +471,7 @@ class GUI(QMainWindow):
 
         outputs = QGroupBox('Outputs')
         of = QFormLayout(outputs)
-        if self.owner is not None: of.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        if self.compact_layout: of.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         of.addRow('Generated images', self.edit_path('output_dir', folder=True))
         of.addRow('Edited images', self.edit_path('edit_output_dir', folder=True))
         self.prefix = QLineEdit()
@@ -452,7 +489,26 @@ class GUI(QMainWindow):
         reset = QPushButton('Clear displayed logs')
         reset.clicked.connect(self.logs.clear)
         lv.addWidget(reset)
-        tabs.addTab(logtab, 'Logs')
+        if not self.framevision_embedded:
+            tabs.addTab(logtab, 'Logs')
+        else:
+            logtab.setParent(self)
+            logtab.hide()
+
+        self.action_row = self.hbox(self.go, self.open_folder_btn)
+        try:
+            from helpers.batch import add_image_batch_button
+        except ImportError:
+            from batch import add_image_batch_button
+        self.prompt_batch_button = add_image_batch_button(self.action_row.layout(), self, self._submit_prompt_batch, allow_files=lambda: self.mode.currentText() == 'Edit', title='MiniMax Image batch', ready=lambda: not self.busy)
+        self.action_row.setContentsMargins(0, 4, 0, 0)
+        self.centralWidget().layout().addWidget(self.action_row, 0)
+        if self.owner is not None:
+            self.action_row.hide()
+        # GrizzlyMax-only controls are intentionally hidden in the FrameVision image page.
+        if self.framevision_embedded:
+            self.queue_btn.hide()
+            self.cancel.hide()
 
     def connect_change_tracking(self):
         self.mode.currentTextChanged.connect(self.schedule_save)
@@ -546,20 +602,23 @@ class GUI(QMainWindow):
             self.log('Settings save failed: ' + str(e))
 
     def log(self, message):
-        self.logs.appendPlainText(f'[{time.strftime("%H:%M:%S")}] {message}')
+        if not self.framevision_embedded:
+            self.logs.appendPlainText(f'[{time.strftime("%H:%M:%S")}] {message}')
         p = ROOT / 'logs' / f'h3_image_gui_{time.strftime("%Y%m%d")}.log'
         p.parent.mkdir(exist_ok=True)
         with p.open('a', encoding='utf-8') as f:
             f.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} {message}\n')
 
     def update_detail_controls(self, *args):
-        allowed = self.mode.currentText() == 'Generate'
+        allowed = self.mode.currentText() == 'Generate' and _SUPPORTS_DETAILS
+        if not _SUPPORTS_DETAILS:
+            self.enhanced_details.setToolTip('Requires a newer H3 image engine supporting enhanced details.')
         self.enhanced_details.setEnabled(allowed)
         self.detail_influence.setEnabled(allowed and self.enhanced_details.isChecked())
 
     def mode_update(self, mode):
         self.update_detail_controls()
-        self.go.setText('Edit image' if mode == 'Edit' else 'Generate image')
+        self.go.setText('Add to queue' if self.framevision_embedded else ('Edit image' if mode == 'Edit' else 'Generate image'))
         if self.owner is not None and hasattr(self.owner, 'gen'):
             self.owner._sync_main_generate_button()
         for widget in (self.ref_toolbar, self.images, self.ref_hint):
@@ -770,41 +829,134 @@ class GUI(QMainWindow):
         Path(path).mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).resolve())))
 
+    def ensure_environment(self):
+        """Shared preflight for direct generation and queue entry points."""
+        python = Path(self.d.get('backend_python') or DEFAULT['backend_python'])
+        main = Path(self.d.get('backend_main') or DEFAULT['backend_main'])
+        # Match the runtime's legacy backend migration behavior.
+        if main == ROOT / 'vendor' / 'ComfyUI' / 'main.py' and not main.is_file():
+            main = Path(DEFAULT['backend_main'])
+        if python.is_file() and main.is_file():
+            return True
+        answer = QMessageBox.question(
+            self, 'Environment not found',
+            'Environment not found, open H3 image installer?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer == QMessageBox.StandardButton.Yes:
+            try:
+                from helpers.opt_installs import show_optional_installs
+                show_optional_installs(parent=self.window(), root_dir=str(ROOT), focus_h3_image=True)
+            except Exception as exc:
+                QMessageBox.warning(self, 'H3 image installer', str(exc))
+        return False
+
+    def _prepare_request(self, prompt_override=None, source_override=None):
+        d = self.gather()
+        if prompt_override is not None: d["prompt"] = prompt_override
+        if source_override is not None: d["references"] = [source_override]
+        is_edit = d['mode'] == 'Edit'
+        if not d['prompt'].strip():
+            raise H3Error('Enter a prompt.')
+        refs = d['references'] if is_edit else []
+        if is_edit and not refs:
+            raise H3Error('Add an image to edit.')
+        if any(not Path(x).is_file() for x in refs):
+            raise H3Error('Missing reference image.')
+        models = self.selected_models()
+        if not all(path and Path(path).is_file() for path in models.values()):
+            raise H3Error('Install or select diffusion, encoder and VAE checkpoints in Settings.')
+        seed = d['seed'] if d['seed'] >= 0 else random.randrange(2**32)
+        out = d['edit_output_dir'] if is_edit else d['output_dir']
+        prefix = ''.join(x if x.isalnum() or x in '_-' else '_' for x in d['filename_prefix']) or 'H3_Image'
+        return {
+            'mode': d['mode'],
+            'prompt': d['prompt'],
+            'width': int(d['width']),
+            'height': int(d['height']),
+            'seed': int(seed),
+            'steps': int(d['steps']),
+            'references': list(refs),
+            'output_dir': str(out),
+            'filename_prefix': prefix,
+            'lowvram': bool(d['lowvram']),
+            'smart_framing': bool(d.get('smart_framing', True)),
+            'backend_python': str(d['backend_python']),
+            'backend_main': str(d['backend_main']),
+            'backend_url': str(d['backend_url']),
+            'models': {k: str(v) for k, v in models.items()},
+            'enhanced_details': bool(d.get('enhanced_details', False) and not is_edit),
+            'detail_influence': float(d.get('detail_influence', 0.25)),
+        }
+
+    def _submit_prompt_batch(self, prompt, source, index, total):
+        if not self.ensure_environment(): return False
+        request = self._prepare_request(prompt, source)
+        try:
+            from helpers.batch import unique_batch_filename
+        except ImportError:
+            from batch import unique_batch_filename
+        request["filename_prefix"] = unique_batch_filename(request["filename_prefix"], index)
+        from helpers.queue_adapter import enqueue_h3_image_request
+        qid = enqueue_h3_image_request(request, root=str(ROOT))
+        if not qid: return False
+        self.status.setText('Queued')
+        self.log(f'Queued H3 image batch job: {qid}')
+        return True
+
+    def add_to_queue(self):
+        if self.busy:
+            return
+        if not self.ensure_environment():
+            return
+        self.save()
+        try:
+            request = self._prepare_request()
+            from helpers.queue_adapter import enqueue_h3_image_request
+            qid = enqueue_h3_image_request(request, root=str(ROOT))
+            self.status.setText('Queued')
+            self.log(f'Queued H3 image job: {qid}')
+            self.log(f'Queue job: {request["mode"]} {request["width"]}×{request["height"]} | Seed: {request["seed"]} | Steps: {request["steps"]} | References: {len(request["references"])} | Low VRAM: {"ON" if request["lowvram"] else "OFF"} | Framing helper: {"ON" if request.get("smart_framing", True) else "OFF"}')
+        except Exception as e:
+            self.log(str(e))
+            QMessageBox.warning(self, 'Add to queue', str(e))
+
+
     def generate(self):
         if self.busy:
             return
+        if not self.ensure_environment():
+            return
         self.save()
+        if self.framevision_embedded:
+            self.add_to_queue()
+            return
         if self.owner is not None:
             self.owner._enqueue_image_job()
             return
-        d = self.gather()
-        is_edit = d['mode'] == 'Edit'
         try:
-            if not d['prompt'].strip():
-                raise H3Error('Enter a prompt.')
-            refs = d['references'] if is_edit else []
-            if is_edit and not refs:
-                raise H3Error('Add an image to edit.')
-            if any(not Path(x).is_file() for x in refs):
-                raise H3Error('Missing reference image.')
-            models = self.selected_models()
-            if not all(path and Path(path).is_file() for path in models.values()):
-                raise H3Error('Install or select diffusion, encoder and VAE checkpoints in Settings.')
-            seed = d['seed'] if d['seed'] >= 0 else random.randrange(2**32)
-            out = d['edit_output_dir'] if is_edit else d['output_dir']
-            prefix = ''.join(x if x.isalnum() or x in '_-' else '_' for x in d['filename_prefix']) or 'H3_Image'
+            request = self._prepare_request()
+            refs = request['references']
+            models = request['models']
+            seed = request['seed']
+            out = request['output_dir']
+            prefix = request['filename_prefix']
+            is_edit = request['mode'] == 'Edit'
             self.stop_event.clear()
             self.busy = True
             self.go.setEnabled(False)
-            self.cancel.setEnabled(True)
+            if self.queue_btn is not None:
+                self.queue_btn.setEnabled(False)
+            if self.cancel is not None and self.cancel.isVisible():
+                self.cancel.setEnabled(True)
             self.status.setText('Generating…')
 
             def work():
                 try:
-                    ensure_backend(self.server, d['backend_python'], d['backend_main'], d['backend_url'], d['lowvram'], self.sig.log.emit, self.stop_event, selected=models)
+                    ensure_backend(self.server, request['backend_python'], request['backend_main'], request['backend_url'], request['lowvram'], self.sig.log.emit, self.stop_event, selected=models)
                     result = generate(
-                        d['backend_url'], None, d['prompt'], seed, d['width'], d['height'],
-                        {k: Path(v).name for k, v in models.items()}, refs, out, prefix, self.sig.log.emit, self.stop_event, d.get('smart_framing', True), steps=d['steps'], enhanced_details=d.get('enhanced_details', False) and not is_edit, detail_influence=d.get('detail_influence', 0.25)
+                        request['backend_url'], None, request['prompt'], seed, request['width'], request['height'],
+                        {k: Path(v).name for k, v in models.items()}, refs, out, prefix, self.sig.log.emit, self.stop_event, request.get('smart_framing', True), steps=request['steps'], **({'enhanced_details': request.get('enhanced_details', False) and not is_edit, 'detail_influence': request.get('detail_influence', 0.25)} if _SUPPORTS_DETAILS else {})
                     )
                     self.sig.done.emit(result, None)
                 except Exception as e:
@@ -812,11 +964,11 @@ class GUI(QMainWindow):
 
             threading.Thread(target=work, daemon=True).start()
             self.job_started = time.monotonic()
-            self.current_job_desc = f'{d["mode"]} {d["width"]}×{d["height"]}'
+            self.current_job_desc = f'{request["mode"]} {request["width"]}×{request["height"]}'
             diff_name = Path(models['diffusion']).name if models.get('diffusion') else '-'
             enc_name = Path(models['encoder']).name if models.get('encoder') else '-'
             vae_name = Path(models['vae']).name if models.get('vae') else '-'
-            self.log(f'Job: {d["mode"]} {d["width"]}×{d["height"]} | Seed: {seed} | Steps: {d["steps"]} | References: {len(refs)} | Low VRAM: {"ON" if d["lowvram"] else "OFF"} | Framing helper: {"ON" if d.get("smart_framing", True) else "OFF"}')
+            self.log(f'Job: {request["mode"]} {request["width"]}×{request["height"]} | Seed: {seed} | Steps: {request["steps"]} | References: {len(refs)} | Low VRAM: {"ON" if request["lowvram"] else "OFF"} | Framing helper: {"ON" if request.get("smart_framing", True) else "OFF"}')
             self.log(f'Models: Diffusion={diff_name} | Text encoder={enc_name} | VAE={vae_name}')
             self.log(f'Output folder: {out}')
         except Exception as e:
@@ -831,7 +983,10 @@ class GUI(QMainWindow):
     def finished(self, paths, error):
         self.busy = False
         self.go.setEnabled(True)
-        self.cancel.setEnabled(False)
+        if self.queue_btn is not None:
+            self.queue_btn.setEnabled(True)
+        if self.cancel is not None:
+            self.cancel.setEnabled(False)
         if error:
             self.status.setText('Failed')
             self.log('ERROR: ' + error)
