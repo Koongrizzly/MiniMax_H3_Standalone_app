@@ -3,7 +3,7 @@
 No browser, no full model downloads, no additional Python dependencies.
 Optional drafter changes are only initiated by the explicit settings action.
 Only models advertised by the inference API and mapped to an existing GGUF
-in the user's chat folder are eligible. Unknown/ambiguous mappings fail closed.
+in the user's chat folder are eligible. Unknown/ambiguous mappings fail closed..
 """
 from __future__ import annotations
 
